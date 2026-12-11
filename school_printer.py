@@ -99,7 +99,7 @@ DB_NAME = "school_printer.db"
 # 프로그램이 스스로 업데이트를 확인하는 일은 없다.
 # 관리자가 버튼을 눌렀을 때만 확인한다.
 # -----------------------------
-APP_VERSION = "1.6.15"
+APP_VERSION = "1.6.16"
 GITHUB_REPO = "sicgaonnury/printer"
 DEFAULT_ADMIN_PASSWORD = "1234"
 
@@ -679,6 +679,23 @@ def init_db():
     )
     """)
 
+    # 바코드 스캔 기록 (학생 입력창에서 찍은 코드 · 시각 · 결과)
+    # '단순 기록' 방식에서는 명단에 없는 코드도 그대로 남는다
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS scan_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scan_date TEXT NOT NULL,
+        scan_time TEXT NOT NULL,
+        code TEXT NOT NULL,
+        student_number TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT '',
+        place TEXT NOT NULL DEFAULT '',
+        result TEXT NOT NULL DEFAULT ''
+    )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_scan_logs_date ON scan_logs (scan_date)")
+
     cur.execute("""
     CREATE TABLE IF NOT EXISTS shutdown_schedules (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -778,6 +795,8 @@ SETTING_LABELS = {
     "shared_usb_delete_after_print": "공용 USB 출력 후 삭제",
     "umbrella_url": "우산 웹앱 주소",
     "umbrella_key": "우산 웹앱 연결 키",
+    "scan_mode": "바코드 인증 방식",
+    "file_share_enabled": "파일 공유",
 }
 
 SECRET_SETTINGS = {"admin_password", "admin_barcode", "umbrella_key"}
@@ -788,6 +807,8 @@ _SETTING_VALUE_NAMES = {
     "admin_mode": {"single": "단일 비밀번호", "individual": "관리자별 비밀번호"},
     "student_number_format": {"plain": "10101 그대로", "dashed": "1-1-1 → 10101"},
     "student_number_login": {"0": "막음", "1": "허용"},
+    "scan_mode": {"lookup": "학생 조회", "record": "단순 기록"},
+    "file_share_enabled": {"0": "끔", "1": "켬"},
     "shared_usb_delete_after_print": {"0": "끔", "1": "켬"},
     "fullscreen": {"0": "끔", "1": "켬"},
     "block_system_keys": {"0": "끔", "1": "켬"},
@@ -1898,6 +1919,89 @@ def get_student(card_code, allow_number=True):
 
     conn.close()
     return row
+
+
+# -----------------------------
+# 바코드 인증 방식 · 스캔 기록 · 파일 공유 켜고 끄기
+#
+#   학생 조회 (lookup) — 예전과 같다. 명단에 있는 학생증(또는 학번)만 들어온다.
+#   단순 기록 (record) — 어떤 바코드든 찍으면 들어온다. 명단과 맞지 않아도 된다.
+#                        찍은 코드 · 시각은 '바코드 스캔 기록' 에 남고,
+#                        출력 기록에는 그 코드로 남는다 (이름은 '미등록').
+#                        명단에 있는 학생이면 이름 · 학번을 같이 남기고,
+#                        관리자가 '사용 중지' 해 둔 학생은 이 방식에서도 막는다.
+# -----------------------------
+SCAN_MODE_LOOKUP = "lookup"
+SCAN_MODE_RECORD = "record"
+SCAN_MODE_LABELS = {SCAN_MODE_LOOKUP: "학생 조회", SCAN_MODE_RECORD: "단순 기록"}
+UNREGISTERED_NAME = "미등록"
+
+
+def get_scan_mode():
+    value = get_setting("scan_mode", SCAN_MODE_LOOKUP)
+    return value if value in SCAN_MODE_LABELS else SCAN_MODE_LOOKUP
+
+
+def file_share_enabled():
+    """파일 공유(와이파이로 파일 보내기)를 쓸지. 기본값은 켜짐."""
+    return get_setting("file_share_enabled", "1") != "0"
+
+
+def save_scan_log(code, student_number, name, place, result, mode=None):
+    now = datetime.now()
+    try:
+        conn = connect_db()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO scan_logs (scan_date, scan_time, code, student_number, name, mode, place, result)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (str(now.date()), now.strftime("%H:%M:%S"), normalize_card_code(code) or str(code or ""),
+             student_number or "", name or "", SCAN_MODE_LABELS.get(mode or get_scan_mode(), ""),
+             place or "", result or "")
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass   # 기록 실패로 출력까지 막히면 안 된다
+
+
+def query_scan_logs(start_date=None, end_date=None, keyword="", limit=None):
+    """바코드 스캔 기록 (최근 것부터). 날짜는 'YYYY-MM-DD'."""
+    sql = ("SELECT scan_date, scan_time, code, student_number, name, mode, place, result "
+           "FROM scan_logs WHERE 1=1")
+    args = []
+    if start_date:
+        sql += " AND scan_date >= ?"
+        args.append(start_date)
+    if end_date:
+        sql += " AND scan_date <= ?"
+        args.append(end_date)
+    keyword = str(keyword or "").strip()
+    if keyword:
+        like = f"%{keyword}%"
+        sql += " AND (code LIKE ? OR student_number LIKE ? OR name LIKE ?)"
+        args += [like, like, like]
+    sql += " ORDER BY id DESC"
+    if limit:
+        sql += f" LIMIT {int(limit)}"
+    conn = connect_db()
+    cur = conn.cursor()
+    cur.execute(sql, args)
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def clear_scan_logs():
+    conn = connect_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM scan_logs")
+    count = cur.rowcount
+    conn.commit()
+    conn.close()
+    return count
 
 
 def get_student_number(card_code):
@@ -7617,6 +7721,10 @@ class PrinterKioskApp:
         highlight = getattr(self, "_highlight_share_button", False)
         self._highlight_share_button = False
 
+        # 관리자가 파일 공유를 꺼 두었으면 버튼을 아예 띄우지 않는다
+        if not file_share_enabled():
+            return
+
         if not highlight:
             self.secondary_button(
                 self.outer, "파일 공유",
@@ -8146,6 +8254,14 @@ class PrinterKioskApp:
         아무나 파일을 보내지 못하도록 학생증을 먼저 스캔하게 한다.
         스캔한 학생의 학번·이름으로 파일 이름이 붙어 저장된다.
         """
+        # 관리자가 파일 공유를 꺼 두었으면 들어오지 않는다 (단축키 Ctrl+Shift+S 포함)
+        if not file_share_enabled():
+            stop_upload_server()
+            messagebox.showinfo("안내", "지금은 파일 공유를 쓸 수 없습니다.\nUSB에 파일을 담아 와서 출력해 주세요.")
+            if getattr(self, "_current_user", None) is None:
+                self.start_screen()
+            return
+
         error = start_upload_server()
 
         card = self.build_card()
@@ -8166,8 +8282,8 @@ class PrinterKioskApp:
         current = getattr(self, "_current_user", None)
         if current:
             card_code, name, number = current
-            token = create_share_session(number, name)
-            self.file_share_qr_screen(token, number, name)
+            token = create_share_session(number or card_code, name)
+            self.file_share_qr_screen(token, number or card_code, name)
             return
 
         row = ctk.CTkFrame(card, fg_color="transparent")
@@ -8196,29 +8312,26 @@ class PrinterKioskApp:
                 entry.focus_set()
                 return
 
-            user = get_student(code, allow_number=student_number_login_allowed())
-
-            if user is None:
-                messagebox.showerror("등록되지 않음", self.unknown_card_message(code))
+            # 관리자코드는 여기서 받지 않는다 (첫 화면에서 찍는다)
+            if self.match_admin_code(code):
                 entry.delete(0, tk.END)
                 entry.focus_set()
                 return
 
-            card_code, name, active, unlimited, _ = user
+            result = self.authenticate_scan(code, "파일 보내기")
 
-            if active == 0:
-                messagebox.showerror("사용 제한", "비활성화된 사용자입니다. 관리자에게 문의하세요.")
+            if result is None:
                 entry.delete(0, tk.END)
                 entry.focus_set()
                 return
 
-            number = get_student_number(card_code)
+            card_code, name, _unlimited, number = result
 
             # 파일을 보낸 뒤 바로 출력하러 갈 수 있도록 기억해 둔다
             self._current_user = (card_code, name, number)
 
-            token = create_share_session(number, name)
-            self.file_share_qr_screen(token, number, name)
+            token = create_share_session(number or card_code, name)
+            self.file_share_qr_screen(token, number or card_code, name)
 
         entry.bind("<Return>", lambda e: confirm())
 
@@ -8437,7 +8550,7 @@ class PrinterKioskApp:
                 return
 
             card_code = current[0]
-            user = get_student(card_code)
+            user = self.session_user(card_code, current[1])
 
             if user is None:
                 messagebox.showwarning("안내", "등록 정보를 확인할 수 없습니다.")
@@ -8511,7 +8624,7 @@ class PrinterKioskApp:
                 return
 
             card_code, user_name, _ = current
-            user = get_student(card_code)
+            user = self.session_user(card_code, user_name)
 
             if user is None:
                 self.start_screen()
@@ -8706,6 +8819,45 @@ class PrinterKioskApp:
             )
         return f"등록되지 않은 학생증 코드입니다.\n관리자에게 문의하세요.\n\n입력 코드: {code}"
 
+    def authenticate_scan(self, card_code, place):
+        """
+        학생 입력창에서 찍은 코드를 지금 인증 방식에 맞게 확인한다.
+        통과하면 (학생증 코드, 이름, 무제한 여부, 학번) 을, 막히면 안내를 띄우고 None 을 돌려준다.
+        찍을 때마다 '바코드 스캔 기록' 에 남는다.
+        """
+        mode = get_scan_mode()
+        user = get_student(card_code, allow_number=student_number_login_allowed())
+
+        if user is not None:
+            code, name, active, unlimited, _ = user
+            number = get_student_number(code)
+            if active == 0:
+                save_scan_log(code, number, name, place, "사용 중지 학생 (막음)", mode)
+                messagebox.showerror("사용 제한", "비활성화된 사용자입니다. 관리자에게 문의하세요.")
+                return None
+            save_scan_log(code, number, name, place, "기록" if mode == SCAN_MODE_RECORD else "인증", mode)
+            return code, name, unlimited, number
+
+        if mode == SCAN_MODE_RECORD:
+            # 명단에 없어도 들어온다. 코드가 곧 이 사람의 이름표 역할을 한다.
+            save_scan_log(card_code, "", "", place, "기록 (명단에 없음)", mode)
+            return card_code, UNREGISTERED_NAME, 0, ""
+
+        save_scan_log(card_code, "", "", place, "등록되지 않은 코드 (막음)", mode)
+        messagebox.showerror("인증 실패", self.unknown_card_message(card_code))
+        return None
+
+    def session_user(self, card_code, fallback_name=""):
+        """
+        이미 들어온 사람을 다시 확인할 때 (파일 공유 → 출력 등).
+        '단순 기록' 방식에서 명단에 없는 코드면 미등록 사용자로 본다.
+        돌려주는 값은 get_student() 와 같은 모양, 없으면 None.
+        """
+        user = get_student(card_code)
+        if user is None and get_scan_mode() == SCAN_MODE_RECORD:
+            return (card_code, fallback_name or UNREGISTERED_NAME, 1, 0, "")
+        return user
+
     def check_user(self):
         raw_code = self.card_entry.get().strip()
         card_code = normalize_card_code(raw_code)
@@ -8722,20 +8874,13 @@ class PrinterKioskApp:
             self.admin_menu()
             return
 
-        # 학번으로 들어오는 것은 보호 기능 설정에서 허용했을 때만
-        user = get_student(card_code, allow_number=student_number_login_allowed())
-
-        if not user:
-            messagebox.showerror("인증 실패", self.unknown_card_message(card_code))
+        # 학생 조회 / 단순 기록 — 보호 기능 설정 → 학생 인증 · 파일 공유 에서 고른다
+        result = self.authenticate_scan(card_code, "첫 화면")
+        if result is None:
             self.reset_scan_entry()
             return
 
-        card_code, name, active, unlimited, _ = user
-
-        if active == 0:
-            messagebox.showerror("사용 제한", "비활성화된 사용자입니다. 관리자에게 문의하세요.")
-            self.reset_scan_entry()
-            return
+        card_code, name, unlimited, number = result
 
         # 제한값이 0 이면 제한을 두지 않는다
         if not unlimited and not is_unlimited_limit():
@@ -8753,7 +8898,7 @@ class PrinterKioskApp:
                 return
 
         # 파일 공유에서 다시 스캔하지 않아도 되도록 기억해 둔다
-        self._current_user = (card_code, name, get_student_number(card_code))
+        self._current_user = (card_code, name, number)
 
         self.file_screen(card_code, name, unlimited)
 
@@ -8762,7 +8907,8 @@ class PrinterKioskApp:
         self._highlight_share_button = True
 
         # 파일 공유를 누르기 전에 이 컴퓨터의 와이파이 정보를 미리 읽어 둔다 (화면이 멈추지 않게)
-        threading.Thread(target=get_share_wifi, daemon=True).start()
+        if file_share_enabled():
+            threading.Thread(target=get_share_wifi, daemon=True).start()
         card = self.build_card()
         self.make_title(card, "파일 선택 화면")
 
@@ -8773,29 +8919,36 @@ class PrinterKioskApp:
         how_inner = ctk.CTkFrame(how, fg_color="transparent")
         how_inner.pack(padx=30, pady=(16, 18))
 
-        line1 = ctk.CTkFrame(how_inner, fg_color="transparent")
-        line1.pack()
+        if file_share_enabled():
+            line1 = ctk.CTkFrame(how_inner, fg_color="transparent")
+            line1.pack()
 
-        ctk.CTkLabel(
-            line1, text="파일을 옮기려면 오른쪽 아래",
-            font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
-        ).pack(side="left")
+            ctk.CTkLabel(
+                line1, text="파일을 옮기려면 오른쪽 아래",
+                font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
+            ).pack(side="left")
 
-        ctk.CTkLabel(
-            line1, text=" 파일 공유 ", corner_radius=8,
-            fg_color=COLOR_PRIMARY, text_color="#FFFFFF",
-            font=(self.font_family, 21, "bold"), height=36
-        ).pack(side="left", padx=8)
+            ctk.CTkLabel(
+                line1, text=" 파일 공유 ", corner_radius=8,
+                fg_color=COLOR_PRIMARY, text_color="#FFFFFF",
+                font=(self.font_family, 21, "bold"), height=36
+            ).pack(side="left", padx=8)
 
-        ctk.CTkLabel(
-            line1, text="버튼을 누르거나,",
-            font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
-        ).pack(side="left")
+            ctk.CTkLabel(
+                line1, text="버튼을 누르거나,",
+                font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
+            ).pack(side="left")
 
-        ctk.CTkLabel(
-            how_inner, text="모니터 앞 USB 포트에 USB를 삽입하세요.",
-            font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
-        ).pack(pady=(6, 0))
+            ctk.CTkLabel(
+                how_inner, text="모니터 앞 USB 포트에 USB를 삽입하세요.",
+                font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
+            ).pack(pady=(6, 0))
+        else:
+            # 파일 공유를 꺼 두면 USB 한 가지 방법만 안내한다
+            ctk.CTkLabel(
+                how_inner, text="파일을 옮기려면 모니터 앞 USB 포트에 USB를 삽입하세요.",
+                font=(self.font_family, 23, "bold"), text_color=COLOR_USB_NOTICE_TEXT
+            ).pack()
 
         ctk.CTkLabel(
             how_inner, text="USB를 꽂았다면 아래 ‘문서 파일 선택’ → 창 왼쪽 ‘내 PC’ 에서 USB를 고르세요.",
@@ -11326,12 +11479,13 @@ class PrinterKioskApp:
         self.secondary_button(btn_frame, "특정 사용자 기록 확인", self.show_specific_user_logs, width=180, height=44, font_size=16).grid(row=0, column=2, padx=6, pady=6)
         self.primary_button(btn_frame, "CSV로 내보내기", self.log_export_screen, width=180, height=44, font_size=16).grid(row=0, column=3, padx=6, pady=6)
         self.danger_button(btn_frame, "전체 기록 초기화", self.clear_all_logs, width=180, height=44, font_size=16).grid(row=0, column=4, padx=6, pady=6)
+        self.secondary_button(btn_frame, "바코드 스캔 기록", self.scan_log_screen, width=170, height=44, font_size=16).grid(row=0, column=5, padx=6, pady=6)
 
         self.log_tree = ttk.Treeview(
             card,
             columns=("c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"),
             show="headings",
-            height=15,
+            height=12,
             style="App.Treeview"
         )
 
@@ -11429,11 +11583,20 @@ class PrinterKioskApp:
                 # 학번으로 입력해도 찾을 수 있게 get_student를 거친다
                 student = get_student(raw_user)
 
-                if not student:
-                    messagebox.showerror("오류", "해당하는 사용자를 찾을 수 없습니다.")
-                    return None
-
-                card_code = student[0]
+                if student:
+                    card_code = student[0]
+                else:
+                    # '단순 기록' 방식으로 남은 명단 밖 코드도 내보낼 수 있게
+                    code = normalize_card_code(raw_user)
+                    conn = connect_db()
+                    found = conn.execute(
+                        "SELECT 1 FROM print_logs WHERE student_id=? LIMIT 1", (code,)
+                    ).fetchone()
+                    conn.close()
+                    if not found:
+                        messagebox.showerror("오류", "해당하는 사용자를 찾을 수 없습니다.")
+                        return None
+                    card_code = code
             elif need_user:
                 messagebox.showwarning("입력 오류", "사용자를 입력하세요.")
                 return None
@@ -13328,6 +13491,297 @@ class PrinterKioskApp:
         self.link_button(row, "취소", lambda: self.umbrella_overdue_screen(reload=False),
                          width=110, height=44).grid(row=0, column=3, padx=6)
 
+    # ==========================================================
+    # 학생 인증 · 파일 공유 설정
+    # ==========================================================
+    def student_access_screen(self):
+        """
+        학생 입력창에서 바코드를 어떻게 받을지, 파일 공유를 쓸지 정한다.
+          · 인증 방식: 학생 조회(명단에 있는 학생만) / 단순 기록(어떤 바코드든 기록만)
+          · 학번으로도 로그인 허용
+          · 파일 공유 사용
+        """
+        if not self.require_perm("kiosk"):
+            return
+
+        card = self.build_card()
+        self.make_title(card, "학생 인증 · 파일 공유 설정")
+
+        # ---- 인증 방식 ----
+        box = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
+        box.pack(fill="x", pady=(0, 14), ipady=6)
+
+        self.body_label(box, "바코드 인증 방식", size=19, bold=True).pack(pady=(14, 10))
+
+        mode_labels = {
+            SCAN_MODE_LOOKUP: "학생 조회 (기존 방식)",
+            SCAN_MODE_RECORD: "단순 기록",
+        }
+        mode_var = tk.StringVar(value=mode_labels[get_scan_mode()])
+
+        explain = self.body_label(box, "", size=14, muted=True, justify="left", wraplength=820)
+
+        def show_explain(_value=None):
+            if mode_var.get() == mode_labels[SCAN_MODE_RECORD]:
+                explain.configure(text=(
+                    "· 어떤 바코드든 찍으면 바로 출력 화면으로 들어갑니다. 명단에 없어도 됩니다.\n"
+                    "· 찍은 코드와 시각은 '바코드 스캔 기록' 에 남고, 출력 기록에는 그 코드로 남습니다 (이름: 미등록).\n"
+                    "· 명단에 있는 학생이면 학번 · 이름도 같이 남고, '사용 중지' 학생은 그대로 막습니다.\n"
+                    "· 하루 출력 제한은 찍은 코드마다 따로 셉니다."
+                ))
+            else:
+                explain.configure(text=(
+                    "· 이용자 명단에 있는 학생증(또는 학번)만 들어올 수 있습니다.\n"
+                    "· 명단에 없는 코드는 '등록되지 않은 학생증' 으로 막습니다.\n"
+                    "· 찍은 기록은 이 방식에서도 '바코드 스캔 기록' 에 남습니다."
+                ))
+
+        ctk.CTkSegmentedButton(
+            box, values=list(mode_labels.values()), variable=mode_var, command=show_explain,
+            height=46, corner_radius=12, border_width=3,
+            font=(self.font_family, 16, "bold"),
+            fg_color=COLOR_SECONDARY_BG, selected_color=COLOR_PRIMARY, selected_hover_color=COLOR_PRIMARY_HOVER,
+            unselected_color=COLOR_SECONDARY_BG, unselected_hover_color=COLOR_SECONDARY_BG_HOVER,
+            text_color=COLOR_TEXT
+        ).pack(pady=(0, 10))
+        explain.pack(padx=24, pady=(0, 12))
+        show_explain()
+
+        # ---- 학번 로그인 · 파일 공유 ----
+        opts = ctk.CTkFrame(card, fg_color="transparent")
+        opts.pack(pady=(0, 6))
+
+        check_style = dict(
+            onvalue=1, offvalue=0, font=(self.font_family, 16), text_color=COLOR_TEXT,
+            fg_color=COLOR_PRIMARY, hover_color=COLOR_PRIMARY_HOVER
+        )
+
+        left = ctk.CTkFrame(opts, fg_color="transparent")
+        left.grid(row=0, column=0, padx=(0, 24), sticky="n")
+        ctk.CTkFrame(opts, fg_color=COLOR_BORDER, width=1, height=10).grid(row=0, column=1, sticky="ns")
+        right = ctk.CTkFrame(opts, fg_color="transparent")
+        right.grid(row=0, column=2, padx=(24, 0), sticky="n")
+
+        number_login_var = tk.IntVar(value=1 if student_number_login_allowed() else 0)
+        ctk.CTkCheckBox(left, text="학번으로도 로그인 허용", variable=number_login_var, **check_style).pack(pady=(4, 8))
+        self.body_label(
+            left,
+            "끄면 학생 입력창에서 학생증 코드로만 들어옵니다.\n"
+            "(단순 기록 방식에서 끄면 학번을 넣어도\n"
+            " 이름 없이 그 숫자 그대로 기록됩니다)",
+            size=13, muted=True
+        ).pack()
+
+        share_var = tk.IntVar(value=1 if file_share_enabled() else 0)
+        ctk.CTkCheckBox(right, text="파일 공유 사용 (와이파이로 파일 보내기)", variable=share_var, **check_style).pack(pady=(4, 8))
+        self.body_label(
+            right,
+            "끄면 오른쪽 아래 '파일 공유' 버튼이 사라지고\n"
+            "파일 선택 화면에는 USB 안내만 나옵니다.\n"
+            "파일 받기용 웹서버도 멈춥니다.",
+            size=13, muted=True
+        ).pack()
+
+        # ── 파일 공유 방화벽 (보호 기능 설정에서 옮겨 옴) ──
+        ctk.CTkFrame(right, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(14, 10))
+
+        self.body_label(right, "파일 공유 방화벽", size=16, bold=True).pack(pady=(0, 4))
+
+        firewall_state = "허용됨" if is_firewall_rule_present() else "설정 안 됨"
+        self.body_label(
+            right, f"{FILE_SHARE_PORT}번 포트: {firewall_state}  ·  누르면 관리자 권한 확인 창이 뜹니다.",
+            size=13, muted=True
+        ).pack(pady=(0, 8))
+
+        def apply_firewall(allow):
+            if allow:
+                message = (
+                    f"파일 공유용 {FILE_SHARE_PORT}번 포트를\n"
+                    "Windows 방화벽에서 허용하시겠습니까?"
+                )
+            else:
+                message = (
+                    "파일 공유용 방화벽 허용을 취소하시겠습니까?\n"
+                    "학생이 파일을 보낼 수 없게 됩니다."
+                )
+
+            if not messagebox.askyesno("확인", message):
+                return
+
+            error = add_firewall_rule() if allow else remove_firewall_rule()
+
+            if error:
+                messagebox.showerror("실패", error)
+            else:
+                admin_log("방화벽 설정", f"{FILE_SHARE_PORT}번 포트 {'허용' if allow else '차단'}")
+                messagebox.showinfo(
+                    "완료",
+                    f"방화벽 설정을 변경했습니다.\n\n"
+                    f"{FILE_SHARE_PORT}번 포트 {'허용' if allow else '차단'}"
+                )
+
+            self.student_access_screen()
+
+        firewall_frame = ctk.CTkFrame(right, fg_color="transparent")
+        firewall_frame.pack(pady=(0, 4))
+
+        self.primary_button(
+            firewall_frame, "방화벽 제한 해제",
+            lambda: apply_firewall(True), width=160, height=42
+        ).grid(row=0, column=0, padx=6)
+
+        self.secondary_button(
+            firewall_frame, "허용 취소",
+            lambda: apply_firewall(False), width=120, height=42
+        ).grid(row=0, column=1, padx=6)
+
+        # ---- 저장 ----
+        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(16, 14))
+
+        def save():
+            mode = SCAN_MODE_RECORD if mode_var.get() == mode_labels[SCAN_MODE_RECORD] else SCAN_MODE_LOOKUP
+            set_setting("scan_mode", mode)
+            set_setting("student_number_login", "1" if number_login_var.get() == 1 else "0")
+            set_setting("file_share_enabled", "1" if share_var.get() == 1 else "0")
+            if share_var.get() != 1:
+                stop_upload_server()
+            messagebox.showinfo(
+                "완료",
+                f"저장했습니다.\n\n인증 방식: {SCAN_MODE_LABELS[mode]}\n"
+                f"학번 로그인: {'허용' if number_login_var.get() == 1 else '막음'}\n"
+                f"파일 공유: {'켜짐' if share_var.get() == 1 else '꺼짐'}"
+            )
+            self.kiosk_setting_screen()
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(pady=(0, 10))
+        self.primary_button(row, "저장", save, width=180, height=50).grid(row=0, column=0, padx=6)
+        scan_btn = self.secondary_button(row, "바코드 스캔 기록 보기", lambda: self.scan_log_screen(back=self.student_access_screen),
+                                         width=210, height=50)
+        scan_btn.grid(row=0, column=1, padx=6)
+        if not admin_has_permission("logs"):
+            scan_btn.configure(state="disabled")
+        self.link_button(card, "보호 기능 설정으로", self.kiosk_setting_screen, width=200, height=42).pack()
+
+    # ==========================================================
+    # 바코드 스캔 기록
+    # ==========================================================
+    def scan_log_screen(self, back=None):
+        """학생 입력창에서 찍은 바코드 기록을 보고 CSV 로 내보낸다."""
+        if not self.require_perm("logs"):
+            return
+
+        back = back or self.log_manage_screen
+        card = self.build_card()
+        self.make_title(card, "바코드 스캔 기록")
+
+        self.body_label(
+            card,
+            f"지금 인증 방식: {SCAN_MODE_LABELS[get_scan_mode()]}  ·  "
+            "학생 입력창(첫 화면 · 파일 보내기)에서 찍은 코드가 모두 남습니다. 관리자코드는 남지 않습니다.",
+            size=14, muted=True, wraplength=1100
+        ).pack(pady=(0, 12))
+
+        bar = ctk.CTkFrame(card, fg_color="transparent")
+        bar.pack(pady=(0, 10))
+
+        period_labels = ["오늘", "최근 7일", "최근 30일", "전체"]
+        period_var = tk.StringVar(value="오늘")
+
+        def period_range():
+            today = date.today()
+            choice = period_var.get()
+            if choice == "오늘":
+                return str(today), str(today)
+            if choice == "최근 7일":
+                return str(today - timedelta(days=6)), str(today)
+            if choice == "최근 30일":
+                return str(today - timedelta(days=29)), str(today)
+            return None, None
+
+        ctk.CTkSegmentedButton(
+            bar, values=period_labels, variable=period_var, command=lambda _v: refresh(),
+            height=40, corner_radius=10, border_width=3,
+            font=(self.font_family, 14, "bold"),
+            fg_color=COLOR_SECONDARY_BG, selected_color=COLOR_CARD, selected_hover_color=COLOR_CARD,
+            unselected_color=COLOR_SECONDARY_BG, unselected_hover_color=COLOR_SECONDARY_BG_HOVER,
+            text_color=COLOR_TEXT
+        ).grid(row=0, column=0, padx=6)
+
+        search = self.make_entry(bar, width=240, height=40, font_size=15, justify="left")
+        search.grid(row=0, column=1, padx=(14, 6))
+        search.bind("<Return>", lambda _e: refresh())
+        self.secondary_button(bar, "검색", lambda: refresh(), width=80, height=40, font_size=15).grid(row=0, column=2, padx=6)
+
+        count_label = self.body_label(bar, "", size=15, bold=True)
+        count_label.grid(row=0, column=3, padx=(14, 0))
+
+        tree = ttk.Treeview(card, columns=("c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"),
+                            show="headings", height=11, style="App.Treeview")
+        headings = ["날짜", "시간", "찍은 코드", "학번", "이름", "방식", "위치", "결과"]
+        widths = [130, 100, 170, 100, 120, 110, 120, 230]
+        for i, (h, w) in enumerate(zip(headings, widths), start=1):
+            tree.heading(f"c{i}", text=h)
+            tree.column(f"c{i}", width=w, minwidth=w, stretch=False, anchor="center")
+        tree.tag_configure("blocked", foreground=COLOR_DANGER)
+        tree.tag_configure("unknown", foreground="#B26A00")
+        tree.pack(pady=(0, 14))
+
+        shown = {"rows": []}
+
+        def refresh():
+            start, end = period_range()
+            rows = query_scan_logs(start, end, search.get())
+            shown["rows"] = rows
+            for iid in tree.get_children():
+                tree.delete(iid)
+            for r in rows[:2000]:
+                result = r[7] or ""
+                tag = ("blocked",) if "막음" in result else (("unknown",) if "명단에 없음" in result else ())
+                tree.insert("", "end", values=r, tags=tag)
+            people = len({r[2] for r in rows})
+            more = " (화면에는 최근 2000건)" if len(rows) > 2000 else ""
+            count_label.configure(text=f"{len(rows)}건 · {people}명{more}")
+
+        def export_csv():
+            rows = shown["rows"]
+            if not rows:
+                messagebox.showinfo("안내", "내보낼 기록이 없습니다.")
+                return
+            path = filedialog.asksaveasfilename(
+                title="바코드 스캔 기록 CSV 저장",
+                defaultextension=".csv",
+                initialfile=f"바코드스캔기록_{period_var.get().replace(' ', '')}_{date.today()}.csv",
+                filetypes=[("CSV", "*.csv")]
+            )
+            if not path:
+                return
+            try:
+                with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(headings)
+                    w.writerows(rows)
+            except Exception as e:
+                messagebox.showerror("저장 실패", str(e))
+                return
+            admin_log("바코드 스캔 기록 내보내기", f"{period_var.get()} · {len(rows)}건 · {os.path.basename(path)}")
+            messagebox.showinfo("완료", f"{len(rows)}건을 저장했습니다.\n{path}")
+
+        def clear_all():
+            if not messagebox.askyesno("확인", "바코드 스캔 기록을 모두 지웁니다.\n출력 기록은 그대로 남습니다.\n\n계속할까요?"):
+                return
+            count = clear_scan_logs()
+            admin_log("바코드 스캔 기록 초기화", f"{count}건 삭제")
+            refresh()
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack()
+        self.primary_button(row, "CSV로 내보내기", export_csv, width=180, height=46, font_size=16).grid(row=0, column=0, padx=6)
+        self.danger_button(row, "기록 초기화", clear_all, width=150, height=46).grid(row=0, column=1, padx=6)
+        self.link_button(row, "돌아가기", back, width=150, height=44).grid(row=0, column=2, padx=6)
+
+        refresh()
+
     def kiosk_setting_screen(self):
         """
         보호 기능 설정 화면.
@@ -13435,91 +13889,24 @@ class PrinterKioskApp:
         self.danger_button(lock_frame, "잠금 적용", lambda: apply_lock(True), width=150, height=46).grid(row=0, column=0, padx=6)
         self.secondary_button(lock_frame, "잠금 해제", lambda: apply_lock(False), width=150, height=46).grid(row=0, column=1, padx=6)
 
-        # ── 왼쪽 — 파일 공유 방화벽 ──
-        ctk.CTkFrame(left, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(16, 14))
 
-        self.body_label(left, "파일 공유 방화벽", size=20, bold=True).pack(pady=(0, 10))
-
-        firewall_state = "허용됨" if is_firewall_rule_present() else "설정 안 됨"
-        self.body_label(
-            left, f"{FILE_SHARE_PORT}번 포트: {firewall_state}", size=15
-        ).pack(pady=(0, 8))
+        # ==========================================================
+        # 오른쪽 — 학생 인증 · 파일 공유 (자세한 설정은 따로 연다)
+        # ==========================================================
+        self.body_label(right, "학생 인증 · 파일 공유", size=20, bold=True).pack(pady=(0, 10))
 
         self.body_label(
-            left,
-            "학생 기기가 파일을 보내려면 이 포트를 열어야 합니다.\n"
-            "누르면 관리자 권한 확인 창이 뜹니다.",
-            size=14, muted=True
-        ).pack(pady=(0, 11))
-
-        def apply_firewall(allow):
-            if allow:
-                message = (
-                    f"파일 공유용 {FILE_SHARE_PORT}번 포트를\n"
-                    "Windows 방화벽에서 허용하시겠습니까?"
-                )
-            else:
-                message = (
-                    "파일 공유용 방화벽 허용을 취소하시겠습니까?\n"
-                    "학생이 파일을 보낼 수 없게 됩니다."
-                )
-
-            if not messagebox.askyesno("확인", message):
-                return
-
-            error = add_firewall_rule() if allow else remove_firewall_rule()
-
-            if error:
-                messagebox.showerror("실패", error)
-            else:
-                admin_log("방화벽 설정", f"{FILE_SHARE_PORT}번 포트 {'허용' if allow else '차단'}")
-                messagebox.showinfo(
-                    "완료",
-                    f"방화벽 설정을 변경했습니다.\n\n"
-                    f"{FILE_SHARE_PORT}번 포트 {'허용' if allow else '차단'}"
-                )
-
-            self.kiosk_setting_screen()
-
-        firewall_frame = ctk.CTkFrame(left, fg_color="transparent")
-        firewall_frame.pack(pady=(0, 4))
-
-        self.primary_button(
-            firewall_frame, "방화벽 제한 해제",
-            lambda: apply_firewall(True), width=170, height=46
-        ).grid(row=0, column=0, padx=6)
+            right,
+            f"{SCAN_MODE_LABELS[get_scan_mode()]}"
+            f"  ·  학번 로그인 {'허용' if student_number_login_allowed() else '막음'}"
+            f"  ·  파일 공유 {'켜짐' if file_share_enabled() else '꺼짐'}",
+            size=15
+        ).pack(pady=(0, 10))
 
         self.secondary_button(
-            firewall_frame, "허용 취소",
-            lambda: apply_firewall(False), width=130, height=46
-        ).grid(row=0, column=1, padx=6)
-
-
-        # ==========================================================
-        # 오른쪽 — 학생 로그인
-        # ==========================================================
-        self.body_label(right, "학생 로그인", size=20, bold=True).pack(pady=(0, 10))
-
-        number_login_var = tk.IntVar(value=1 if student_number_login_allowed() else 0)
-
-        ctk.CTkCheckBox(
-            right,
-            text="학번으로도 로그인 허용 (학생 입력창)",
-            variable=number_login_var,
-            onvalue=1,
-            offvalue=0,
-            font=(self.font_family, 15),
-            text_color=COLOR_TEXT,
-            fg_color=COLOR_PRIMARY,
-            hover_color=COLOR_PRIMARY_HOVER
-        ).pack(pady=(0, 8))
-
-        self.body_label(
-            right,
-            "끄면 첫 화면과 파일 보내기에서 학생증 코드로만 들어옵니다.\n"
-            "(남의 학번으로 대신 출력하는 것을 막을 수 있습니다)\n"
-            "관리자 화면의 학번 검색은 그대로 됩니다.",
-            size=13, muted=True
+            right, "학생 인증 · 파일 공유 설정",
+            self.student_access_screen,
+            width=240, height=48
         ).pack(pady=(0, 16))
 
         # ── 오른쪽 — 자동 종료 ──
@@ -13534,14 +13921,7 @@ class PrinterKioskApp:
         else:
             summary = "등록된 일정이 없습니다."
 
-        self.body_label(right, summary, size=15).pack(pady=(0, 8))
-
-        self.body_label(
-            right,
-            "요일별로 다른 시각을 지정하거나,\n"
-            "특정 날짜만 따로 정할 수 있습니다.",
-            size=14, muted=True
-        ).pack(pady=(0, 11))
+        self.body_label(right, summary + "  (요일별 · 특정 날짜)", size=15).pack(pady=(0, 10))
 
         self.secondary_button(
             right, "자동 종료 일정 관리",
@@ -13554,14 +13934,12 @@ class PrinterKioskApp:
 
         self.body_label(right, "프로그램 업데이트", size=20, bold=True).pack(pady=(0, 10))
 
-        self.body_label(right, f"현재 버전  v{APP_VERSION}", size=15).pack(pady=(0, 8))
+        self.body_label(right, f"현재 버전  v{APP_VERSION}", size=15).pack(pady=(0, 4))
 
         self.body_label(
-            right,
-            "버튼을 눌렀을 때만 새 버전을 확인합니다.\n"
-            "평소에는 인터넷에 접속하지 않습니다.",
+            right, "버튼을 눌렀을 때만 새 버전을 확인합니다.",
             size=14, muted=True
-        ).pack(pady=(0, 11))
+        ).pack(pady=(0, 10))
 
         self.secondary_button(
             right, "업데이트 확인",
@@ -13582,9 +13960,6 @@ class PrinterKioskApp:
             key_value = "1" if key_block_var.get() == 1 else "0"
             set_setting("block_system_keys", key_value)
 
-            # 학번 로그인 허용 여부 (바뀌면 작업 기록에 '설정 변경 · 학번으로 로그인' 으로 남는다)
-            set_setting("student_number_login", "1" if number_login_var.get() == 1 else "0")
-
             key_message = ""
             if key_value == "1":
                 if start_key_blocker():
@@ -13599,10 +13974,13 @@ class PrinterKioskApp:
             messagebox.showinfo("완료", "보호 기능 설정을 저장했습니다." + key_message)
             self.admin_menu()
 
-        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(16, 14))
+        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(14, 12))
 
-        self.primary_button(card, "저장", save_kiosk_setting, width=200, height=52).pack(pady=(0, 12))
-        self.link_button(card, "관리자 메뉴로", self.admin_menu, width=180, height=42).pack()
+        # 125% 배율에서도 잘리지 않게 저장 · 돌아가기를 한 줄에 둔다
+        bottom = ctk.CTkFrame(card, fg_color="transparent")
+        bottom.pack()
+        self.primary_button(bottom, "저장", save_kiosk_setting, width=200, height=52).grid(row=0, column=0, padx=8)
+        self.link_button(bottom, "관리자 메뉴로", self.admin_menu, width=180, height=42).grid(row=0, column=1, padx=8)
 
 
 if __name__ == "__main__":
