@@ -99,7 +99,7 @@ DB_NAME = "school_printer.db"
 # 프로그램이 스스로 업데이트를 확인하는 일은 없다.
 # 관리자가 버튼을 눌렀을 때만 확인한다.
 # -----------------------------
-APP_VERSION = "1.6.16"
+APP_VERSION = "1.6.21"
 GITHUB_REPO = "sicgaonnury/printer"
 DEFAULT_ADMIN_PASSWORD = "1234"
 
@@ -696,6 +696,16 @@ def init_db():
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_scan_logs_date ON scan_logs (scan_date)")
 
+    # 구글 시트로 아직 보내지 못한 기록
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS sheet_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL
+    )
+    """)
+
     cur.execute("""
     CREATE TABLE IF NOT EXISTS shutdown_schedules (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -706,6 +716,9 @@ def init_db():
         created_date TEXT NOT NULL
     )
     """)
+
+    # v1.6.16 이 명단에 없는 바코드에 적어 둔 '미등록' 이름을 비운다 (바코드만 보이게)
+    cur.execute("UPDATE print_logs SET student_name='' WHERE student_name='미등록'")
 
     default_settings = {
         "daily_limit": "3",
@@ -795,11 +808,15 @@ SETTING_LABELS = {
     "shared_usb_delete_after_print": "공용 USB 출력 후 삭제",
     "umbrella_url": "우산 웹앱 주소",
     "umbrella_key": "우산 웹앱 연결 키",
+    "sheet_log_url": "구글 시트 연동 주소",
+    "sheet_log_key": "구글 시트 연결 키",
+    "sheet_log_scan": "구글 시트에 스캔 기록",
+    "sheet_log_print": "구글 시트에 출력 기록",
     "scan_mode": "바코드 인증 방식",
     "file_share_enabled": "파일 공유",
 }
 
-SECRET_SETTINGS = {"admin_password", "admin_barcode", "umbrella_key"}
+SECRET_SETTINGS = {"admin_password", "admin_barcode", "umbrella_key", "sheet_log_key"}
 
 _SETTING_VALUE_NAMES = {
     "limit_mode": {"count": "횟수", "pages": "용지 장수"},
@@ -809,6 +826,8 @@ _SETTING_VALUE_NAMES = {
     "student_number_login": {"0": "막음", "1": "허용"},
     "scan_mode": {"lookup": "학생 조회", "record": "단순 기록"},
     "file_share_enabled": {"0": "끔", "1": "켬"},
+    "sheet_log_scan": {"0": "끔", "1": "켬"},
+    "sheet_log_print": {"0": "끔", "1": "켬"},
     "shared_usb_delete_after_print": {"0": "끔", "1": "켬"},
     "fullscreen": {"0": "끔", "1": "켬"},
     "block_system_keys": {"0": "끔", "1": "켬"},
@@ -1925,16 +1944,21 @@ def get_student(card_code, allow_number=True):
 # 바코드 인증 방식 · 스캔 기록 · 파일 공유 켜고 끄기
 #
 #   학생 조회 (lookup) — 예전과 같다. 명단에 있는 학생증(또는 학번)만 들어온다.
-#   단순 기록 (record) — 어떤 바코드든 찍으면 들어온다. 명단과 맞지 않아도 된다.
+#   단순 기록 (record) — 학생증 코드 형식(숫자 4개 + 알파벳 1개)이면 명단에 없어도 들어온다.
 #                        찍은 코드 · 시각은 '바코드 스캔 기록' 에 남고,
-#                        출력 기록에는 그 코드로 남는다 (이름은 '미등록').
+#                        출력 기록에는 그 코드로 남는다 (이름은 비워 둔다).
 #                        명단에 있는 학생이면 이름 · 학번을 같이 남기고,
 #                        관리자가 '사용 중지' 해 둔 학생은 이 방식에서도 막는다.
 # -----------------------------
 SCAN_MODE_LOOKUP = "lookup"
 SCAN_MODE_RECORD = "record"
 SCAN_MODE_LABELS = {SCAN_MODE_LOOKUP: "학생 조회", SCAN_MODE_RECORD: "단순 기록"}
-UNREGISTERED_NAME = "미등록"
+UNREGISTERED_NAME = ""          # 명단에 없으면 이름 없이 바코드만 보여 준다
+
+
+def is_student_card_format(code):
+    """학생증 코드 형식인지: 숫자 4개 + 알파벳 1개 (예: 0000A)"""
+    return re.fullmatch(r"[0-9]{4}[A-Z]", normalize_card_code(code)) is not None
 
 
 def get_scan_mode():
@@ -1945,6 +1969,222 @@ def get_scan_mode():
 def file_share_enabled():
     """파일 공유(와이파이로 파일 보내기)를 쓸지. 기본값은 켜짐."""
     return get_setting("file_share_enabled", "1") != "0"
+
+
+# -----------------------------
+# 구글 시트 연동 — 스캔 · 출력 기록을 바로 구글 시트에 추가한다
+#
+# 기록은 먼저 이 컴퓨터의 대기열(sheet_queue)에 넣고, 뒤에서 도는 스레드가 보낸다.
+# 그래서 인터넷이 느리거나 끊겨도 출력은 기다리지 않고, 연결되면 밀린 것부터 이어서 올라간다.
+# 줄마다 고유 번호를 붙여 보내므로, 응답을 못 받아 다시 보내도 시트에 두 번 적히지 않는다.
+# -----------------------------
+SHEET_LOG_RETRY_SECONDS = 30
+SHEET_LOG_BATCH = 50
+
+_sheet_log_wake = threading.Event()
+_sheet_log_lock = threading.Lock()
+_sheet_log_state = {"thread": None, "error": "", "last_ok": ""}
+
+
+def sheet_log_enabled(kind):
+    """kind: 'print'(출력) 또는 'scan'(바코드 스캔)"""
+    return bool(get_setting("sheet_log_url", "").strip()) and get_setting(f"sheet_log_{kind}", "1") == "1"
+
+
+def queue_sheet_log(kind, values):
+    """구글 시트로 보낼 한 줄을 대기열에 넣는다. 실패해도 출력은 막지 않는다."""
+    try:
+        if not sheet_log_enabled(kind):
+            return
+        import json
+        import uuid
+        conn = connect_db()
+        conn.execute("INSERT INTO sheet_queue (uid, kind, payload) VALUES (?, ?, ?)",
+                     (uuid.uuid4().hex, kind, json.dumps(values, ensure_ascii=False)))
+        conn.commit()
+        conn.close()
+        _sheet_log_wake.set()
+    except Exception:
+        pass
+
+
+def sheet_queue_count():
+    conn = connect_db()
+    count = conn.execute("SELECT COUNT(*) FROM sheet_queue").fetchone()[0]
+    conn.close()
+    return count
+
+
+def _post_json(url, payload, timeout=40):
+    """JSON 을 POST 로 보내고 답을 글자로 돌려준다."""
+    import json
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        request = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json", "User-Agent": "SchoolPrinterKiosk"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"구글이 오류를 돌려주었습니다. (코드 {e.code})")
+    except urllib.error.URLError as e:
+        curl = shutil.which("curl.exe")
+        if not (isinstance(e.reason, ssl.SSLError) and curl):
+            raise RuntimeError("인터넷에 연결하지 못했습니다.")
+
+    # 학생 정보를 보내므로 인증서 확인은 끄지 않는다. 파이썬이 인증서를 확인하지 못하면
+    # (학교망 인증서 등) 윈도우 인증서 저장소를 쓰는 curl.exe 로 한 번 더 보낸다.
+    result = subprocess.run(
+        [curl, "-sS", "-L", "--max-time", str(timeout), "-H", "Content-Type: application/json",
+         "--data-binary", "@-", url],
+        input=body, capture_output=True, timeout=timeout + 10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0:
+        raise RuntimeError("구글에 안전하게 연결하지 못했습니다. (인증서 확인 실패)")
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def post_sheet_rows(url, key, rows):
+    """rows: [{"id", "kind", "values"}]. 실패하면 RuntimeError."""
+    import json
+    raw = _post_json(url, {"action": "printer_log", "key": key, "rows": rows})
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise RuntimeError("시트 대신 웹 페이지가 왔습니다. 주소와 배포 권한('모든 사용자')을 확인해 주세요.")
+    if data.get("ok"):
+        return data
+    if data.get("error") == "key":
+        raise RuntimeError("연결 키가 맞지 않습니다. Apps Script 의 LOG_KEY 와 같게 넣어 주세요.")
+    raise RuntimeError(f"구글 시트 오류: {data.get('error', '')}")
+
+
+def flush_sheet_queue():
+    """밀린 기록을 모두 보낸다. 실패하면 RuntimeError."""
+    import json
+    with _sheet_log_lock:
+        while True:
+            url = get_setting("sheet_log_url", "").strip()
+            if not url:
+                return
+            conn = connect_db()
+            items = conn.execute("SELECT id, uid, kind, payload FROM sheet_queue ORDER BY id LIMIT ?",
+                                 (SHEET_LOG_BATCH,)).fetchall()
+            conn.close()
+            if not items:
+                return
+            post_sheet_rows(url, get_setting("sheet_log_key", ""),
+                            [{"id": uid, "kind": kind, "values": json.loads(payload)}
+                             for _, uid, kind, payload in items])
+            conn = connect_db()
+            conn.executemany("DELETE FROM sheet_queue WHERE id=?", [(i[0],) for i in items])
+            conn.commit()
+            conn.close()
+            _sheet_log_state["last_ok"] = datetime.now().strftime("%m-%d %H:%M:%S")
+            _sheet_log_state["error"] = ""
+
+
+def start_sheet_log_sender():
+    """뒤에서 대기열을 보내는 스레드를 한 번만 띄운다."""
+    if _sheet_log_state["thread"] is not None:
+        return
+
+    def loop():
+        while True:
+            _sheet_log_wake.wait(SHEET_LOG_RETRY_SECONDS)
+            _sheet_log_wake.clear()
+            try:
+                flush_sheet_queue()
+            except Exception as e:
+                _sheet_log_state["error"] = str(e)
+                time.sleep(5)      # 계속 실패할 때 쉬지 않고 두드리지 않도록
+
+    _sheet_log_state["thread"] = threading.Thread(target=loop, daemon=True)
+    _sheet_log_state["thread"].start()
+
+
+SHEET_LOG_APPS_SCRIPT = r"""
+// ===== 공용 프린터 기록 → 구글 시트 =====
+// 1) 기록을 모을 구글 시트를 새로 만들고  확장 프로그램 → Apps Script  를 연다.
+// 2) 있던 내용을 지우고 이 코드를 붙여 넣은 뒤 저장한다.
+// 3) 배포 → 새 배포 → 유형: 웹 앱 → 실행: 나 / 액세스 권한: 모든 사용자 → 배포
+// 4) 나온 /exec 주소를 프린터 프로그램의 '구글 시트 연동' 에 넣는다.
+// '출력기록' · '스캔기록' 시트는 첫 기록이 올 때 저절로 만들어진다.
+
+const LOG_KEY = '__KEY__';   // 프린터 프로그램의 '연결 키'와 똑같이
+
+const LOG_SHEETS = {
+  print: { name: '출력기록', head: ['날짜', '시간', '바코드', '학번', '이름', '파일명', '용지 장수', '인쇄 방식', '프린터', '결과'] },
+  scan:  { name: '스캔기록', head: ['날짜', '시간', '바코드', '학번', '이름', '위치', '결과'] }
+};
+
+function doPost(e) {
+  let data;
+  try { data = JSON.parse(e.postData.contents); } catch (err) { return logJson_({ ok: false, error: 'format' }); }
+  if (String(data.key || '') !== LOG_KEY) return logJson_({ ok: false, error: 'key' });
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return logJson_({ ok: false, error: 'busy' });
+  try {
+    const cache = CacheService.getScriptCache();
+    const groups = {};
+    const ids = {};
+    let added = 0;
+    (data.rows || []).forEach(function (r) {
+      if (!LOG_SHEETS[r.kind] || cache.get(r.id)) return;   // 다시 보낸 줄은 건너뛴다
+      (groups[r.kind] = groups[r.kind] || []).push(r.values);
+      ids[r.id] = '1';
+      added++;
+    });
+    Object.keys(groups).forEach(function (kind) {
+      const sheet = logSheet_(LOG_SHEETS[kind]);
+      const width = LOG_SHEETS[kind].head.length;
+      const rows = groups[kind].map(function (v) {
+        return LOG_SHEETS[kind].head.map(function (_, i) { return v[i] === undefined || v[i] === null ? '' : v[i]; });
+      });
+      const start = sheet.getLastRow() + 1;
+      const lack = start + rows.length - 1 - sheet.getMaxRows();
+      if (lack > 0) sheet.insertRowsAfter(sheet.getMaxRows(), lack + 200);
+      const formats = rows.map(function (v) {
+        return v.map(function (x) { return typeof x === 'number' ? '0' : '@'; });   // 앞자리 0 · = 로 시작하는 글자 보존
+      });
+      sheet.getRange(start, 1, rows.length, width).setNumberFormats(formats).setValues(rows);
+    });
+    SpreadsheetApp.flush();
+    if (added) cache.putAll(ids, 21600);
+    return logJson_({ ok: true, added: added });
+  } catch (err) {
+    return logJson_({ ok: false, error: String(err && err.message || err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function logSheet_(info) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(info.name);
+  if (!sheet) sheet = ss.insertSheet(info.name);
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, info.head.length).setValues([info.head]).setFontWeight('bold').setBackground('#e8f0fe');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function logJson_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+""".lstrip()
+
+
+def sheet_log_script(key):
+    safe = str(key or "").replace("\\", "\\\\").replace("'", "\\'")
+    return SHEET_LOG_APPS_SCRIPT.replace("__KEY__", safe)
 
 
 def save_scan_log(code, student_number, name, place, result, mode=None):
@@ -1965,6 +2205,10 @@ def save_scan_log(code, student_number, name, place, result, mode=None):
         conn.close()
     except Exception:
         pass   # 기록 실패로 출력까지 막히면 안 된다
+
+    queue_sheet_log("scan", [str(now.date()), now.strftime("%H:%M:%S"),
+                             normalize_card_code(code) or str(code or ""),
+                             student_number or "", name or "", place or "", result or ""])
 
 
 def query_scan_logs(start_date=None, end_date=None, keyword="", limit=None):
@@ -2100,6 +2344,10 @@ def save_print_log(card_code, name, file_name, printer_name, result, sheet_count
     ))
     conn.commit()
     conn.close()
+
+    queue_sheet_log("print", [str(now.date()), now.strftime("%H:%M:%S"), card_code,
+                              get_student_number(card_code), name or "", file_name,
+                              int(sheet_count), "양면" if duplex else "단면", printer_name, result])
 
 
 def upsert_student(card_code, name, student_number="", active=1, unlimited=0):
@@ -2359,6 +2607,410 @@ def send_pdf_to_printer(file_path, printer_name, duplex=False, page_range=None, 
     return status
 
 
+# -----------------------------
+# 한글 문서 글꼴 보정
+#
+# 한글(HWP · HWPX) 파일은 LibreOffice + H2Orestart 확장으로 PDF 로 바꿔 인쇄한다.
+# 이 컴퓨터에 없는 글꼴(함초롬바탕 · 휴먼명조 · HY신명조 ...)로 만든 문서는 다른 글꼴로
+# 바뀌는데, 글자 폭과 줄 높이가 달라서 줄과 쪽이 밀린다. 세 가지가 갖춰지면 맞는다.
+#
+#   1) 나눔고딕    확장(0.8.0 이상)은 없는 글꼴 대신 나눔고딕을 쓰고 글자 폭을 한글에 맞춰 준다.
+#                  나눔고딕이 없으면 폭 보정을 아예 하지 않는다.
+#   2) 확장 버전   0.8.0 보다 오래된 확장에는 폭 보정이 없다.
+#   3) 글꼴 대체표 확장은 줄 간격을 '원래 글꼴 이름'의 높이로 계산한다. 그 글꼴이 없으면
+#                  윈도우가 아무 글꼴(맑은 고딕 등)이나 골라 그 높이로 계산하는 바람에 줄 간격이
+#                  틀어진다. LibreOffice 대체표에 나눔고딕을 적어 두면 같은 글꼴로 계산한다.
+#
+# 원래 글꼴(함초롬바탕 등)을 윈도우에 설치하면 그 글꼴을 그대로 쓰므로 모양까지 같아진다.
+# -----------------------------
+FONT_SUBSTITUTE = "NanumGothic"
+H2O_MIN_VERSION = (0, 8, 0)
+
+# 내려받는 파일은 내용(sha256)까지 확인하고 쓴다
+NANUM_FONT_FILES = [
+    ("NanumGothic-Regular.ttf",
+     "https://raw.githubusercontent.com/google/fonts/main/ofl/nanumgothic/NanumGothic-Regular.ttf",
+     "76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31"),
+    ("NanumGothic-Bold.ttf",
+     "https://raw.githubusercontent.com/google/fonts/main/ofl/nanumgothic/NanumGothic-Bold.ttf",
+     "f96298f9fb18e364d2370f4c3ce948ac67a2b61af992d7234bc15c42b033c674"),
+]
+H2O_EXTENSION_FILE = (
+    "H2Orestart.oxt",
+    "https://github.com/ebandal/H2Orestart/releases/download/v0.9.1/H2Orestart.oxt",
+    "cab574883b624d1218851b8f6e3ce53e83695db4e42b27c8a56b6aa8554e4115",
+)
+
+# 한글 문서에 자주 쓰이지만 윈도우에 기본으로 들어 있지 않은 글꼴
+COMMON_HANGUL_FONTS = [
+    "함초롬바탕", "함초롬돋움", "HCR Batang", "HCR Dotum", "한컴바탕", "한컴돋움",
+    "휴먼명조", "휴먼고딕", "휴먼옛체", "HY신명조", "HY중고딕", "HY견고딕", "HY견명조",
+    "HY헤드라인M", "HY그래픽", "한양신명조", "한양중고딕", "신명조", "중고딕", "명조", "고딕",
+    "한컴 윤고딕 230", "한컴 윤고딕 240", "한컴 윤고딕 250",
+    "한컴 윤고딕 720", "한컴 윤고딕 740", "한컴 윤고딕 760",
+    "바탕", "바탕체", "돋움", "돋움체", "굴림", "굴림체", "새굴림",
+]
+
+# 같은 글꼴의 다른 이름
+FONT_ALIASES = [
+    {"나눔고딕", "NanumGothic"}, {"함초롬바탕", "HCR Batang"}, {"함초롬돋움", "HCR Dotum"},
+    {"바탕", "Batang"}, {"바탕체", "BatangChe"}, {"돋움", "Dotum"}, {"돋움체", "DotumChe"},
+    {"굴림", "Gulim"}, {"굴림체", "GulimChe"}, {"새굴림", "New Gulim"}, {"궁서", "Gungsuh"},
+    {"맑은 고딕", "Malgun Gothic"}, {"나눔명조", "NanumMyeongjo"}, {"휴먼명조", "HumanMyeongjo"},
+]
+
+_installed_fonts = set()      # 화면 스레드에서 채운다 (tkinter 는 다른 스레드에서 부르면 안 된다)
+
+
+def refresh_installed_fonts(root):
+    """설치된 글꼴 이름을 다시 읽는다. 화면 스레드에서만 부를 것."""
+    global _installed_fonts
+    try:
+        # '@' 로 시작하는 것은 세로쓰기용 이름이다
+        _installed_fonts = {f.strip() for f in tkfont.families(root) if f and not f.startswith("@")}
+    except Exception:
+        pass
+    return _installed_fonts
+
+
+def is_font_installed(name):
+    wanted = {name.lower()}
+    for group in FONT_ALIASES:
+        if any(n.lower() == name.lower() for n in group):
+            wanted |= {n.lower() for n in group}
+    return any(f.lower() in wanted for f in _installed_fonts)
+
+
+def hangul_font_names(path):
+    """한글 문서의 '한글' 글꼴 목록. 읽지 못하면 빈 목록."""
+    ext = os.path.splitext(path)[1].lower()
+    names = []
+    try:
+        if ext == ".hwpx":
+            import html as _html
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                text = z.read("Contents/header.xml").decode("utf-8", errors="replace")
+            for block in re.findall(r'<hh:fontface\b[^>]*lang="HANGUL"[^>]*>(.*?)</hh:fontface>', text, re.S):
+                names += [_html.unescape(n) for n in re.findall(r'<hh:font\b[^>]*\bface="([^"]+)"', block)]
+
+        elif ext == ".hwp":
+            import struct
+            import zlib
+            import olefile
+            ole = olefile.OleFileIO(path)
+            try:
+                flags = struct.unpack("<I", ole.openstream("FileHeader").read(40)[36:40])[0]
+                data = ole.openstream("DocInfo").read()
+            finally:
+                ole.close()
+            if flags & 0x01:
+                data = zlib.decompressobj(-15).decompress(data)
+
+            pos, hangul_count = 0, None
+            while pos + 4 <= len(data):
+                head = struct.unpack_from("<I", data, pos)[0]
+                pos += 4
+                tag, size = head & 0x3FF, head >> 20
+                if size == 0xFFF:
+                    size = struct.unpack_from("<I", data, pos)[0]
+                    pos += 4
+                body = data[pos:pos + size]
+                pos += size
+                if tag == 0x11 and len(body) >= 8:          # ID_MAPPINGS: 두 번째 값 = 한글 글꼴 수
+                    hangul_count = struct.unpack_from("<i", body, 4)[0]
+                elif tag == 0x13 and len(body) >= 3:        # FACE_NAME: 한글 글꼴이 맨 앞에 온다
+                    if hangul_count is not None and len(names) >= hangul_count:
+                        break
+                    length = struct.unpack_from("<H", body, 1)[0]
+                    names.append(body[3:3 + length * 2].decode("utf-16-le", errors="replace"))
+    except Exception:
+        return []
+    return list(dict.fromkeys(n.strip() for n in names if n.strip()))
+
+
+def get_missing_fonts():
+    """지금까지 출력한 한글 문서에 쓰였는데 이 컴퓨터에 없는 글꼴 → 문서 수."""
+    import json
+    try:
+        data = json.loads(get_setting("missing_fonts", "") or "{}")
+        return {str(k): int(v) for k, v in data.items() if not is_font_installed(str(k))}
+    except Exception:
+        return {}
+
+
+def record_missing_fonts(path):
+    if not _installed_fonts:
+        return
+    import json
+    missing = [n for n in hangul_font_names(path) if not is_font_installed(n)]
+    if not missing:
+        return
+    data = get_missing_fonts()
+    for name in missing:
+        data[name] = data.get(name, 0) + 1
+    top = dict(sorted(data.items(), key=lambda kv: -kv[1])[:60])
+    try:
+        set_setting("missing_fonts", json.dumps(top, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def libreoffice_profile_dir():
+    if os.name == "nt":
+        return os.path.join(os.environ.get("APPDATA", ""), "LibreOffice", "4", "user")
+    return os.path.expanduser("~/.config/libreoffice/4/user")
+
+
+def apply_font_substitution():
+    """
+    이 컴퓨터에 없는 한글 글꼴을 LibreOffice 글꼴 대체표에 '나눔고딕' 으로 적는다.
+    변환 직전에 부른다 (LibreOffice 가 꺼져 있을 때). 바뀐 것이 있으면 True.
+    """
+    if not _installed_fonts:
+        return False
+
+    import html as _html
+    profile = libreoffice_profile_dir()
+    path = os.path.join(profile, "registrymodifications.xcu")
+    base = "/org.openoffice.Office.Common/Font/Substitution"
+
+    pairs = []
+    if is_font_installed(FONT_SUBSTITUTE):
+        for name in dict.fromkeys(COMMON_HANGUL_FONTS + sorted(get_missing_fonts())):
+            if not is_font_installed(name):
+                pairs.append(name)
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+               '<oor:items xmlns:oor="http://openoffice.org/2001/registry" '
+               'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+               'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n</oor:items>\n')
+    except Exception:
+        return False
+
+    if "</oor:items>" not in old:
+        return False
+
+    # 예전에 적은 대체표는 지우고 지금 상태로 새로 적는다
+    text = re.sub(r'<item oor:path="' + re.escape(base) + r'[^"]*">.*?</item>\s*', "", old, flags=re.S)
+
+    if pairs:
+        rows = [f'<item oor:path="{base}"><prop oor:name="Replacement" oor:op="fuse">'
+                '<value>true</value></prop></item>']
+        for i, name in enumerate(pairs):
+            rows.append(
+                f'<item oor:path="{base}/FontPairs"><node oor:name="sp{i}" oor:op="replace">'
+                '<prop oor:name="Always" oor:op="fuse"><value>true</value></prop>'
+                '<prop oor:name="OnScreenOnly" oor:op="fuse"><value>false</value></prop>'
+                f'<prop oor:name="ReplaceFont" oor:op="fuse"><value>{_html.escape(name)}</value></prop>'
+                f'<prop oor:name="SubstituteFont" oor:op="fuse"><value>{FONT_SUBSTITUTE}</value></prop>'
+                '</node></item>')
+        text = text.replace("</oor:items>", "\n".join(rows) + "\n</oor:items>")
+
+    # LibreOffice 는 저장할 때 항목 순서를 바꿔 적으므로, 글자가 아니라 내용으로 비교한다
+    def names_in(t):
+        return set(re.findall(r'oor:name="ReplaceFont"[^>]*><value>([^<]*)</value>', t))
+    if names_in(old) == names_in(text):
+        return False
+
+    try:
+        os.makedirs(profile, exist_ok=True)
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(temp, path)
+        return True
+    except Exception:
+        return False
+
+
+def clear_converted_cache():
+    """글꼴이 바뀌면 예전 변환 결과를 버린다. (그대로 두면 밀린 PDF 가 다시 쓰인다)"""
+    folder = get_converted_dir()
+    for name in os.listdir(folder):
+        if name.lower().endswith(".pdf"):
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+
+
+def get_h2orestart_version():
+    """설치된 한글 변환 확장의 버전 (예: '0.9.1'). 없으면 빈 문자열."""
+    import glob
+    roots = [os.path.join(libreoffice_profile_dir(), "uno_packages")]
+    soffice = find_libreoffice()
+    if soffice:
+        roots.append(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(soffice))),
+                                  "share", "uno_packages"))
+
+    # 사용자용 확장이 공용 확장보다 먼저 쓰인다
+    for root in roots:
+        found = []
+        for path in glob.glob(os.path.join(root, "cache", "uno_packages", "*", "*", "description.xml")):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                if "H2Orestart" in text:
+                    m = re.search(r'<version\s+value="([\d.]+)"', text)
+                    if m:
+                        found.append(m.group(1))
+            except OSError:
+                pass
+        if found:
+            return max(found, key=version_numbers)
+    return ""
+
+
+def version_numbers(text):
+    return tuple(int(x) for x in re.findall(r"\d+", text or "")[:3])
+
+
+def _download_checked(url, sha256, dest):
+    """파일을 내려받고 내용이 미리 적어 둔 것과 같은지 확인한다."""
+    import hashlib
+    import ssl
+    import urllib.request
+
+    # 학교망은 중간에서 인증서를 바꿔 끼우는 경우가 있어 인증서는 확인하지 않는다.
+    # 대신 내용의 sha256 이 다르면 쓰지 않는다.
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    request = urllib.request.Request(url, headers={"User-Agent": "SchoolPrinterKiosk"})
+    try:
+        with urllib.request.urlopen(request, context=context, timeout=60) as response:
+            data = response.read()
+    except Exception as e:
+        raise RuntimeError(f"{os.path.basename(dest)} 을(를) 내려받지 못했습니다.\n인터넷 연결을 확인해 주세요. ({e})")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise RuntimeError(f"{os.path.basename(dest)} 의 내용이 예상과 달라 설치하지 않았습니다.")
+    with open(dest, "wb") as f:
+        f.write(data)
+
+
+def install_font_file(path):
+    """글꼴 파일을 지금 사용자에게 설치한다. (관리자 권한이 필요 없다)"""
+    if os.name != "nt":
+        raise RuntimeError("글꼴 설치는 윈도우에서만 할 수 있습니다.")
+    import ctypes
+    import winreg
+
+    folder = os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "Windows", "Fonts")
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, os.path.basename(path))
+    if not os.path.exists(dest) or os.path.getsize(dest) != os.path.getsize(path):
+        shutil.copyfile(path, dest)
+
+    kind = "OpenType" if dest.lower().endswith(".otf") else "TrueType"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                          r"Software\Microsoft\Windows NT\CurrentVersion\Fonts") as key:
+        stem = os.path.splitext(os.path.basename(dest))[0]
+        winreg.SetValueEx(key, f"{stem} ({kind})", 0, winreg.REG_SZ, dest)
+
+    # 다시 로그인하지 않아도 바로 쓰이게 알린다
+    if not ctypes.windll.gdi32.AddFontResourceW(ctypes.c_wchar_p(dest)):
+        raise RuntimeError(f"{os.path.basename(path)} 은(는) 쓸 수 없는 글꼴 파일입니다.")
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001D, 0, 0, 0x0002, 1000, None)
+
+
+def has_shared_h2orestart():
+    """확장이 '모든 사용자용' 으로 깔려 있는지. (설치 프로그램은 이렇게 설치한다)"""
+    import glob
+    soffice = find_libreoffice()
+    if not soffice:
+        return False
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(soffice))), "share", "uno_packages")
+    for path in glob.glob(os.path.join(root, "cache", "uno_packages", "*", "*", "description.xml")):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                if "H2Orestart" in f.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def install_h2orestart(oxt_path):
+    """
+    한글 변환 확장을 설치하거나 새 버전으로 바꾼다. 화면 스레드에서 부를 것 (UAC 창이 뜰 수 있다).
+
+    옛 확장이 '모든 사용자용' 으로 깔려 있는데 사용자용으로 하나 더 올리면 둘이 충돌해
+    한글 파일을 아예 변환하지 못한다. 그래서 그때는 관리자 권한으로 그 자리에서 바꾼다.
+    """
+    soffice = find_libreoffice()
+    if not soffice:
+        raise RuntimeError("LibreOffice가 설치되어 있지 않습니다.")
+    folder = os.path.dirname(soffice)
+    unopkg = next((os.path.join(folder, n) for n in ("unopkg.com", "unopkg.exe", "unopkg")
+                   if os.path.exists(os.path.join(folder, n))), None)
+    if not unopkg:
+        raise RuntimeError("LibreOffice의 확장 설치 도구(unopkg)를 찾지 못했습니다.")
+
+    if not _libreoffice_lock.acquire(timeout=5):
+        raise RuntimeError("지금 다른 파일을 변환하고 있습니다. 잠시 뒤 다시 눌러 주세요.")
+    try:
+        if has_shared_h2orestart():
+            error = _run_as_admin(f'"{unopkg}" add --shared --force --suppress-license "{oxt_path}"')
+            if error:
+                raise RuntimeError(error)
+        else:
+            try:
+                result = subprocess.run([unopkg, "add", "--force", "--suppress-license", oxt_path],
+                                        capture_output=True, timeout=180, stdin=subprocess.DEVNULL,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("확장 설치가 너무 오래 걸려 중단했습니다.")
+            if result.returncode != 0:
+                raise RuntimeError("확장을 설치하지 못했습니다.\n"
+                                   + (result.stderr or b"").decode("utf-8", errors="replace").strip()[-300:])
+    finally:
+        _libreoffice_lock.release()
+
+    if version_numbers(get_h2orestart_version()) < H2O_MIN_VERSION:
+        raise RuntimeError("설치 명령은 끝났지만 새 버전이 확인되지 않습니다.")
+
+
+def setup_hangul_fonts(progress=lambda text: None):
+    """
+    나눔고딕을 설치하고, 확장이 오래됐으면 새 확장을 내려받아 둔다. 이미 있는 것은 건너뛴다.
+    돌려주는 값은 (한 일 목록, 실패 목록, 내려받은 확장 파일 경로 또는 None).
+    확장 설치는 UAC 창이 뜰 수 있어 화면 스레드에서 install_h2orestart 로 따로 한다.
+    """
+    done, failed, oxt = [], [], None
+    work = tempfile.mkdtemp(prefix="school_printer_fonts_")
+
+    if not is_font_installed(FONT_SUBSTITUTE):
+        try:
+            for name, url, digest in NANUM_FONT_FILES:
+                progress(f"{name} 설치 중...")
+                dest = os.path.join(work, name)
+                _download_checked(url, digest, dest)
+                install_font_file(dest)
+            done.append("나눔고딕 설치")
+        except Exception as e:
+            failed.append(f"나눔고딕: {e}")
+
+    if find_libreoffice() and version_numbers(get_h2orestart_version()) < H2O_MIN_VERSION:
+        try:
+            name, url, digest = H2O_EXTENSION_FILE
+            progress("한글 변환 확장 내려받는 중...")
+            dest = os.path.join(work, name)
+            _download_checked(url, digest, dest)
+            oxt = dest
+        except Exception as e:
+            failed.append(f"한글 변환 확장: {e}")
+
+    if oxt is None:
+        shutil.rmtree(work, ignore_errors=True)
+    clear_converted_cache()
+    return done, failed, oxt
+
+
 # LibreOffice 는 같은 프로필을 쓰기 때문에 동시에 여러 번 실행하면
 # 서로 충돌해서 변환에 실패하거나 멈춘다. 한 번에 하나씩만 돌린다.
 _libreoffice_lock = threading.Lock()
@@ -2388,6 +3040,14 @@ def convert_libreoffice_to_pdf(file_path):
         # 기다리는 동안 다른 스레드가 이미 변환했을 수 있다
         if os.path.exists(cached_path):
             return cached_path
+
+        # 한글 문서에 쓰인 글꼴이 없으면 폭 · 줄 간격이 맞는 글꼴로 바꾸도록 적어 둔다
+        try:
+            if os.path.splitext(file_path)[1].lower() in (".hwp", ".hwpx"):
+                record_missing_fonts(file_path)
+            apply_font_substitution()
+        except Exception:
+            pass   # 글꼴 보정이 안 되더라도 변환은 한다
 
         produced = _run_libreoffice_convert(soffice, file_path, out_dir)
 
@@ -6696,10 +7356,7 @@ def resolve_font_family(root):
     Pretendard 폰트가 시스템에 설치되어 있으면 그것을 쓰고,
     없으면 맑은 고딕으로 자동 대체한다.
     """
-    try:
-        families = set(tkfont.families(root))
-    except Exception:
-        families = set()
+    families = refresh_installed_fonts(root)
 
     for candidate in ("Pretendard", "Pretendard Variable", "Pretendard JP"):
         if candidate in families:
@@ -6756,6 +7413,7 @@ class PrinterKioskApp:
         # 이용자 명단 CSV 실시간 연동 시작
         self._user_list_refresh = None
         self.start_user_csv_sync()
+        start_sheet_log_sender()
 
         # 지난번에 남은 변환·미리보기 임시 파일 정리
         try:
@@ -7519,7 +8177,7 @@ class PrinterKioskApp:
 
         title_label.bind("<Button-1>", lambda e: self.admin_login_screen())
 
-    def body_label(self, parent, text, size=18, muted=False, bold=False, justify="center", wraplength=0):
+    def body_label(self, parent, text, size=18, muted=False, bold=False, justify="center", wraplength=0, color=None):
         kwargs = {}
         if wraplength:
             kwargs["wraplength"] = wraplength
@@ -7528,7 +8186,7 @@ class PrinterKioskApp:
             parent,
             text=text,
             font=(self.font_family, size, "bold" if bold else "normal"),
-            text_color=COLOR_TEXT_MUTED if muted else COLOR_TEXT,
+            text_color=color or (COLOR_TEXT_MUTED if muted else COLOR_TEXT),
             justify=justify,
             **kwargs
         )
@@ -8360,7 +9018,7 @@ class PrinterKioskApp:
         self.make_title(card, "파일 보내기")
 
         url = get_file_share_url(token)
-        label = f"{number} {name}".strip() if number else name
+        label = f"{number} {name}".strip()
 
         self.body_label(
             card, f"{label} 님 · 아래 순서대로 진행하세요",
@@ -8839,7 +9497,14 @@ class PrinterKioskApp:
             return code, name, unlimited, number
 
         if mode == SCAN_MODE_RECORD:
-            # 명단에 없어도 들어온다. 코드가 곧 이 사람의 이름표 역할을 한다.
+            # 명단에 없어도 들어오지만, 학생증 코드 형식은 맞아야 한다 (아무 글자나 치고 들어오지 못하게)
+            if not is_student_card_format(card_code):
+                save_scan_log(card_code, "", "", place, "형식이 맞지 않는 코드 (막음)", mode)
+                # 막힌 까닭(형식)은 알려 주지 않는다. 알려 주면 지어낸 코드로 들어오기 쉽다.
+                messagebox.showerror("인증 실패", "사용할 수 없는 코드입니다.")
+                return None
+
+            # 코드가 곧 이 사람의 이름표 역할을 한다.
             save_scan_log(card_code, "", "", place, "기록 (명단에 없음)", mode)
             return card_code, UNREGISTERED_NAME, 0, ""
 
@@ -8891,7 +9556,7 @@ class PrinterKioskApp:
                 unit = "장" if get_limit_mode() == "pages" else "회"
                 messagebox.showerror(
                     "출력 제한",
-                    f"{name} 사용자는 오늘 출력 가능 {'용지 장수' if get_limit_mode()=='pages' else '횟수'}를 초과했습니다.\n"
+                    f"{name or card_code} 사용자는 오늘 출력 가능 {'용지 장수' if get_limit_mode()=='pages' else '횟수'}를 초과했습니다.\n"
                     f"오늘 사용량: {today_count}/{daily_limit}{unit}"
                 )
                 self.start_screen()
@@ -9011,8 +9676,11 @@ class PrinterKioskApp:
         if student_number:
             info_rows.append(("학번", student_number))
 
+        # 명단에 없는 사용자는 이름 행을 아예 넣지 않는다
+        if name:
+            info_rows.append(("이름", name))
+
         info_rows += [
-            ("이름", name),
             (limit_label, limit_text),
             (remain_label, remain_text),
             ("한 번에 선택 가능 파일 수", max_text),
@@ -9375,7 +10043,10 @@ class PrinterKioskApp:
 
         def build_confirm_ui():
             student_number = get_student_number(card_code)
-            user_text = f"{student_number} {name} ({card_code})" if student_number else f"{name} ({card_code})"
+            if not name:
+                user_text = card_code            # 명단에 없는 바코드 (단순 기록 방식)
+            else:
+                user_text = f"{student_number} {name} ({card_code})" if student_number else f"{name} ({card_code})"
 
             info_card = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
             info_card.pack(pady=(0, 12), padx=6, ipadx=24, ipady=18, fill="x")
@@ -9483,7 +10154,9 @@ class PrinterKioskApp:
             refresh_summary()
 
             columns = ("no", "file_name", "file_type", "pages", "copies")
-            tree = ttk.Treeview(card, columns=columns, show="headings", height=8, style="App.Treeview")
+            # 아래 출력 버튼이 125% 배율에서 잘리지 않도록 파일 수만큼만 높이를 잡는다 (넘치면 스크롤)
+            tree = ttk.Treeview(card, columns=columns, show="headings",
+                                height=min(5, max(3, len(file_paths))), style="App.Treeview")
             tree.heading("no", text="번호")
             tree.heading("file_name", text="파일명")
             tree.heading("file_type", text="형식")
@@ -11498,7 +12171,129 @@ class PrinterKioskApp:
 
         self.log_tree.pack(pady=(0, 16))
 
-        self.link_button(card, "관리자 메뉴로", self.admin_menu, width=180, height=42).pack()
+        bottom = ctk.CTkFrame(card, fg_color="transparent")
+        bottom.pack()
+        self.secondary_button(bottom, "구글 시트 연동", self.sheet_log_screen, width=170, height=44, font_size=16).grid(row=0, column=0, padx=8)
+        self.link_button(bottom, "관리자 메뉴로", self.admin_menu, width=180, height=42).grid(row=0, column=1, padx=8)
+
+    # ==========================================================
+    # 구글 시트 연동
+    # ==========================================================
+    def sheet_log_screen(self):
+        """스캔 · 출력 기록을 구글 시트에 바로 추가하는 설정."""
+        if not self.require_perm("logs"):
+            return
+
+        card = self.build_card()
+        self.make_title(card, "구글 시트 연동")
+
+        self.body_label(
+            card,
+            "① 기록을 모을 구글 시트를 새로 만들고 '확장 프로그램 → Apps Script' 를 엽니다.\n"
+            "② '코드 복사' 를 눌러 거기에 붙여 넣고 저장합니다.\n"
+            "③ 배포 → 새 배포 → 웹 앱 (실행: 나, 액세스 권한: 모든 사용자) 후 나온 /exec 주소를 아래에 넣습니다.",
+            size=14, muted=True, justify="left", wraplength=1000
+        ).pack(pady=(0, 14))
+
+        form = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
+        form.pack(pady=(0, 14), ipadx=16, ipady=12)
+
+        import secrets
+        values = [
+            ("웹 앱 주소 (/exec)", get_setting("sheet_log_url", "")),
+            ("연결 키", get_setting("sheet_log_key", "") or secrets.token_urlsafe(12)),
+        ]
+        entries = []
+        for i, (label, value) in enumerate(values):
+            self.body_label(form, label, size=15, muted=True).grid(row=i, column=0, padx=12, pady=8, sticky="e")
+            entry = self.make_entry(form, width=620, height=44, font_size=14, justify="left")
+            entry.grid(row=i, column=1, padx=12, pady=8)
+            entry.insert(0, value)
+            entries.append(entry)
+        url_entry, key_entry = entries
+
+        checks = ctk.CTkFrame(card, fg_color="transparent")
+        checks.pack(pady=(0, 12))
+        options = {}
+        for i, (kind, text) in enumerate([
+            ("scan", "바코드를 찍을 때 기록 (파일 선택 전)"), ("print", "출력할 때 기록")
+        ]):
+            options[kind] = tk.IntVar(value=1 if get_setting(f"sheet_log_{kind}", "1") == "1" else 0)
+            ctk.CTkCheckBox(
+                checks, text=text, variable=options[kind], onvalue=1, offvalue=0,
+                font=(self.font_family, 16), text_color=COLOR_TEXT,
+                fg_color=COLOR_PRIMARY, hover_color=COLOR_PRIMARY_HOVER
+            ).grid(row=0, column=i, padx=14)
+
+        waiting = self.body_label(card, "", size=14, muted=True, wraplength=1000)
+        waiting.pack(pady=(0, 4))
+        status = self.body_label(card, "", size=15, bold=True, wraplength=1000)
+        status.pack(pady=(0, 10))
+
+        def show_waiting():
+            try:
+                if not card.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            text = f"아직 보내지 못한 기록 {sheet_queue_count()}건"
+            if _sheet_log_state["last_ok"]:
+                text += f"  ·  마지막 전송 {_sheet_log_state['last_ok']}"
+            if _sheet_log_state["error"]:
+                text += f"\n최근 오류: {_sheet_log_state['error']}"
+            waiting.configure(text=text)
+            self.root.after(3000, show_waiting)
+
+        def save():
+            set_setting("sheet_log_url", url_entry.get().strip())
+            set_setting("sheet_log_key", key_entry.get().strip())
+            for kind, var in options.items():
+                set_setting(f"sheet_log_{kind}", str(var.get()))
+            _sheet_log_wake.set()
+            status.configure(text="저장했습니다.", text_color=COLOR_SUCCESS)
+
+        def copy_code():
+            save()
+            self.root.clipboard_clear()
+            self.root.clipboard_append(sheet_log_script(key_entry.get().strip()))
+            self.root.update()
+            status.configure(text="코드를 복사했습니다. 연결 키도 채워져 있습니다.", text_color=COLOR_SUCCESS)
+
+        def test():
+            save()
+            url, key = url_entry.get().strip(), key_entry.get().strip()
+            if not url:
+                status.configure(text="웹 앱 주소를 넣어 주세요.", text_color=COLOR_DANGER)
+                return
+            status.configure(text="시험 기록을 보내는 중...", text_color=COLOR_TEXT)
+
+            def worker():
+                import uuid
+                now = datetime.now()
+                try:
+                    post_sheet_rows(url, key, [{
+                        "id": uuid.uuid4().hex, "kind": "scan",
+                        "values": [str(now.date()), now.strftime("%H:%M:%S"), "TEST", "", "", "연결 시험", "시험"]}])
+                    text, color = "연결 성공 · '스캔기록' 시트에 시험 줄이 추가됐습니다.", COLOR_SUCCESS
+                except Exception as e:
+                    text, color = str(e), COLOR_DANGER
+
+                def done():
+                    try:
+                        status.configure(text=text, text_color=color)
+                    except tk.TclError:
+                        pass
+                self.root.after(0, done)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack()
+        self.secondary_button(row, "코드 복사", copy_code, width=140, height=48, font_size=16).grid(row=0, column=0, padx=6)
+        self.secondary_button(row, "연결 시험", test, width=140, height=48, font_size=16).grid(row=0, column=1, padx=6)
+        self.primary_button(row, "저장", save, width=140, height=48, font_size=16).grid(row=0, column=2, padx=6)
+        self.link_button(row, "돌아가기", self.log_manage_screen, width=130, height=44).grid(row=0, column=3, padx=6)
+        show_waiting()
 
     def log_export_screen(self):
         if not self.require_perm("logs"):
@@ -13497,7 +14292,7 @@ class PrinterKioskApp:
     def student_access_screen(self):
         """
         학생 입력창에서 바코드를 어떻게 받을지, 파일 공유를 쓸지 정한다.
-          · 인증 방식: 학생 조회(명단에 있는 학생만) / 단순 기록(어떤 바코드든 기록만)
+          · 인증 방식: 학생 조회(명단에 있는 학생만) / 단순 기록(학생증 코드 형식만 맞으면 기록만)
           · 학번으로도 로그인 허용
           · 파일 공유 사용
         """
@@ -13524,8 +14319,8 @@ class PrinterKioskApp:
         def show_explain(_value=None):
             if mode_var.get() == mode_labels[SCAN_MODE_RECORD]:
                 explain.configure(text=(
-                    "· 어떤 바코드든 찍으면 바로 출력 화면으로 들어갑니다. 명단에 없어도 됩니다.\n"
-                    "· 찍은 코드와 시각은 '바코드 스캔 기록' 에 남고, 출력 기록에는 그 코드로 남습니다 (이름: 미등록).\n"
+                    "· 숫자 4개 + 알파벳 1개(예: 0000A) 형식이면 명단에 없어도 바로 출력 화면으로 들어갑니다.\n"
+                    "· 찍은 코드와 시각은 '바코드 스캔 기록' 에 남고, 출력 기록에는 그 코드로 남습니다 (이름은 빈칸).\n"
                     "· 명단에 있는 학생이면 학번 · 이름도 같이 남고, '사용 중지' 학생은 그대로 막습니다.\n"
                     "· 하루 출력 제한은 찍은 코드마다 따로 셉니다."
                 ))
@@ -13782,6 +14577,157 @@ class PrinterKioskApp:
 
         refresh()
 
+    # ==========================================================
+    # 한글 문서 글꼴 보정
+    # ==========================================================
+    def hangul_font_screen(self, message="", message_color=None):
+        """한글 문서의 쪽이 밀리지 않도록 글꼴 · 확장 상태를 보고 갖춘다."""
+        if not self.require_perm("kiosk"):
+            return
+
+        refresh_installed_fonts(self.root)
+
+        card = self.build_card()
+        self.make_title(card, "한글 문서 글꼴 보정")
+
+        self.body_label(
+            card,
+            "한글 문서에 쓰인 글꼴이 이 컴퓨터에 없으면 줄과 쪽이 밀립니다.\n"
+            "아래 세 가지가 모두 준비되면 글자 폭과 줄 간격을 한글에 맞춰 변환합니다.",
+            size=15, muted=True
+        ).pack(pady=(0, 14))
+
+        nanum = is_font_installed(FONT_SUBSTITUTE)
+        version = get_h2orestart_version()
+        version_ok = version_numbers(version) >= H2O_MIN_VERSION
+        has_libre = bool(find_libreoffice())
+
+        box = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
+        box.pack(fill="x", pady=(0, 14), ipady=10)
+        inner = ctk.CTkFrame(box, fg_color="transparent")
+        inner.pack(pady=(12, 4))
+
+        rows = [
+            ("LibreOffice", has_libre, "설치됨" if has_libre else "없음 (한글 · 워드 파일을 출력할 수 없음)"),
+            ("한글 변환 확장", version_ok,
+             f"버전 {version}" + ("" if version_ok else " · 오래됨 (0.8.0 이상 필요)") if version else "없음"),
+            ("나눔고딕", nanum, "설치됨" if nanum else "없음 (글자 폭을 맞출 수 없음)"),
+        ]
+        for i, (label, ok, text) in enumerate(rows):
+            self.body_label(inner, label, size=16, bold=True).grid(row=i, column=0, padx=(0, 24), pady=4, sticky="w")
+            self.body_label(inner, ("✓  " if ok else "✕  ") + text, size=16,
+                            color=COLOR_SUCCESS if ok else COLOR_DANGER
+                            ).grid(row=i, column=1, pady=4, sticky="w")
+
+        missing = sorted(get_missing_fonts().items(), key=lambda kv: -kv[1])
+        if missing:
+            shown = ", ".join(f"{n}({c})" for n, c in missing[:8]) + (f" 외 {len(missing) - 8}개" if len(missing) > 8 else "")
+        else:
+            shown = "아직 없음"
+        self.body_label(
+            card, f"출력한 한글 문서에 쓰였지만 이 컴퓨터에 없는 글꼴 (문서 수)\n{shown}",
+            size=14, wraplength=820
+        ).pack(pady=(0, 4))
+        self.body_label(
+            card, "이 글꼴 파일을 구해 설치하면 글자 모양까지 원본과 같아집니다.",
+            size=13, muted=True
+        ).pack(pady=(0, 12))
+
+        status = self.body_label(card, message, size=15, bold=True, wraplength=820,
+                                 color=message_color or COLOR_SUCCESS)
+        status.pack(pady=(0, 10))
+
+        buttons = []
+
+        def run(work, finish):
+            """오래 걸리는 일은 따로 돌리고 끝나면 화면에 알린다."""
+            for b in buttons:
+                b.configure(state="disabled")
+
+            def safe(fn, *args):
+                def call():
+                    try:
+                        if card.winfo_exists():
+                            fn(*args)
+                    except tk.TclError:
+                        pass
+                self.root.after(0, call)
+
+            def progress(text):
+                safe(lambda: status.configure(text=text, text_color=COLOR_TEXT))
+
+            def worker():
+                try:
+                    result = work(progress)
+                except Exception as e:
+                    safe(self.hangul_font_screen, str(e), COLOR_DANGER)
+                else:
+                    safe(finish, result)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def auto_setup():
+            def finish(result):
+                done, failed, oxt = result
+                if oxt:
+                    status.configure(text="한글 변환 확장을 설치하는 중... (관리자 확인 창이 뜨면 '예')", text_color=COLOR_TEXT)
+                    self.root.update_idletasks()
+                    try:
+                        install_h2orestart(oxt)
+                        done.append("한글 변환 확장 업데이트")
+                    except Exception as e:
+                        failed.append(f"한글 변환 확장: {e}")
+                    shutil.rmtree(os.path.dirname(oxt), ignore_errors=True)
+                    clear_converted_cache()
+                admin_log("한글 글꼴 보정 준비", ", ".join(done + [f.split(":")[0] + " 실패" for f in failed]) or "이미 준비됨")
+                if failed:
+                    self.hangul_font_screen("\n".join(failed), COLOR_DANGER)
+                else:
+                    self.hangul_font_screen(("완료: " + ", ".join(done)) if done else "이미 모두 준비되어 있습니다.")
+            run(setup_hangul_fonts, finish)
+
+        def add_files():
+            paths = filedialog.askopenfilenames(
+                title="설치할 글꼴 파일 고르기", filetypes=[("글꼴 파일", "*.ttf *.otf *.ttc")])
+            if not paths:
+                return
+
+            def work(progress):
+                for p in paths:
+                    progress(f"{os.path.basename(p)} 설치 중...")
+                    install_font_file(p)
+                clear_converted_cache()
+                return len(paths)
+
+            def finish(count):
+                admin_log("글꼴 설치", ", ".join(os.path.basename(p) for p in paths))
+                self.hangul_font_screen(f"글꼴 파일 {count}개를 설치했습니다.")
+            run(work, finish)
+
+        def test_file():
+            path = filedialog.askopenfilename(
+                title="쪽수를 확인할 한글 파일 고르기", filetypes=[("한글 문서", "*.hwp *.hwpx")])
+            if not path:
+                return
+
+            def work(progress):
+                progress("변환하는 중...")
+                pages = count_pages_for_print(path)
+                if not pages:
+                    raise RuntimeError("파일을 변환하지 못했습니다.")
+                return pages
+            run(work, lambda pages: self.hangul_font_screen(
+                f"{os.path.basename(path)}: {pages}쪽  ·  한글에서 연 쪽수와 같은지 비교해 보세요."))
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(pady=(0, 8))
+        buttons.append(self.primary_button(row, "자동으로 준비", auto_setup, width=170, height=48, font_size=16))
+        buttons.append(self.secondary_button(row, "글꼴 파일 설치", add_files, width=170, height=48, font_size=16))
+        buttons.append(self.secondary_button(row, "쪽수 시험", test_file, width=130, height=48, font_size=16))
+        for i, b in enumerate(buttons):
+            b.grid(row=0, column=i, padx=6)
+        self.link_button(card, "보호 기능 설정으로", self.kiosk_setting_screen, width=200, height=42).pack()
+
     def kiosk_setting_screen(self):
         """
         보호 기능 설정 화면.
@@ -13888,6 +14834,13 @@ class PrinterKioskApp:
 
         self.danger_button(lock_frame, "잠금 적용", lambda: apply_lock(True), width=150, height=46).grid(row=0, column=0, padx=6)
         self.secondary_button(lock_frame, "잠금 해제", lambda: apply_lock(False), width=150, height=46).grid(row=0, column=1, padx=6)
+
+        # ── 왼쪽 — 한글 문서 글꼴 보정 ──
+        ctk.CTkFrame(left, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(14, 14))
+        self.body_label(left, "한글 문서 글꼴 보정", size=20, bold=True).pack(pady=(0, 8))
+        self.secondary_button(
+            left, "글꼴 · 쪽 밀림 설정", self.hangul_font_screen, width=240, height=48
+        ).pack()
 
 
         # ==========================================================
