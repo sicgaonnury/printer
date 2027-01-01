@@ -99,7 +99,7 @@ DB_NAME = "school_printer.db"
 # 프로그램이 스스로 업데이트를 확인하는 일은 없다.
 # 관리자가 버튼을 눌렀을 때만 확인한다.
 # -----------------------------
-APP_VERSION = "1.6.21"
+APP_VERSION = "1.6.22"
 GITHUB_REPO = "sicgaonnury/printer"
 DEFAULT_ADMIN_PASSWORD = "1234"
 
@@ -6081,12 +6081,10 @@ def make_qr_image(text, size=200):
 # 학생 기기가 이 컴퓨터와 같은 와이파이에 붙어야 파일이 오므로,
 # 컴퓨터가 붙어 있는 와이파이를 그대로 안내하는 것이 가장 정확하다.
 #
-# 아래 두 값은 읽지 못했을 때(유선 연결, 권한 부족 등)만 쓰는 예비값이다.
-# DB 설정 share_wifi_ssid / share_wifi_password 가 있으면 예비값보다 우선한다.
+# 읽지 못했을 때(유선 연결, 권한 부족 등)는 DB 설정 share_wifi_ssid / share_wifi_password 를 쓰고,
+# 그것도 없으면 이름 없이 '학교 와이파이에 연결하세요' 라고만 안내한다.
+# 이 파일은 공개 저장소에 올라가므로 와이파이 이름 · 비밀번호를 여기에 적지 않는다.
 # -----------------------------
-SHARE_WIFI_SSID = "Sc_ice_ap50"
-SHARE_WIFI_PASSWORD = "westhi_school_23"
-
 # netsh 를 화면을 열 때마다 부르면 잠깐씩 멈추므로 잠시 기억해 둔다
 _WIFI_CACHE = {"at": 0.0, "value": None}
 _WIFI_CACHE_SECONDS = 60
@@ -6214,13 +6212,13 @@ def get_share_wifi(force=False):
     파일 보내기 화면에 안내할 와이파이.
     돌려주는 값: (이름, 비밀번호 또는 None, 출처)
       출처 'auto'  : 이 컴퓨터가 연결된 와이파이를 읽어 온 값
-      출처 'saved' : 읽지 못해 예비값(설정 · 프로그램 위쪽 상수)을 쓴 값
+      출처 'saved' : 읽지 못해 설정에 저장된 값을 쓴 것 (없으면 빈 문자열)
     """
     try:
-        fallback_ssid = get_setting("share_wifi_ssid", "") or SHARE_WIFI_SSID
-        fallback_pw = get_setting("share_wifi_password", "") or SHARE_WIFI_PASSWORD
+        fallback_ssid = get_setting("share_wifi_ssid", "")
+        fallback_pw = get_setting("share_wifi_password", "")
     except Exception:
-        fallback_ssid, fallback_pw = SHARE_WIFI_SSID, SHARE_WIFI_PASSWORD
+        fallback_ssid, fallback_pw = "", ""
 
     now = time.time()
     if force or _WIFI_CACHE["value"] is None or now - _WIFI_CACHE["at"] > _WIFI_CACHE_SECONDS:
@@ -9083,7 +9081,7 @@ class PrinterKioskApp:
         ssid, password, wifi_source = get_share_wifi()
         _, body1 = step_box(0, 1, "와이파이 연결")
 
-        if password:
+        if ssid and password:
             qr_widget(body1, wifi_qr_payload(ssid, password))
             small(body1, "카메라로 찍으면 바로 연결", size=12)
         else:
@@ -9091,15 +9089,17 @@ class PrinterKioskApp:
             # 잘못된 QR 을 띄우지 않고 이름만 크게 안내한다
             small(
                 body1,
-                "휴대폰 설정 → Wi-Fi 에서\n아래 와이파이에 연결하세요.",
+                ("휴대폰 설정 → Wi-Fi 에서\n아래 와이파이에 연결하세요." if ssid
+                 else "휴대폰 설정 → Wi-Fi 에서\n학교 와이파이에 연결하세요."),
                 size=14, color=COLOR_TEXT, pady=(34, 18)
             )
 
         cred = ctk.CTkFrame(body1, fg_color=COLOR_PRIMARY_SOFT, corner_radius=10)
-        cred.pack(fill="x", pady=(8, 0))
+        if ssid:
+            cred.pack(fill="x", pady=(8, 0))
 
-        rows = [("이름", ssid)]
-        if password:
+        rows = [("이름", ssid)] if ssid else []
+        if ssid and password:
             rows.append(("비번", password))
 
         for i, (key, value) in enumerate(rows):
@@ -11192,7 +11192,7 @@ class PrinterKioskApp:
             card,
             columns=("card_code", "student_number", "name", "unlimited", "active", "created_date"),
             show="headings",
-            height=9,
+            height=8,
             style="App.Treeview"
         )
 
@@ -11550,7 +11550,8 @@ class PrinterKioskApp:
                 text_color=COLOR_DANGER
             )
 
-        self.link_button(card, "관리자 메뉴로", self.admin_menu, width=180, height=38).pack()
+        # 따로 한 줄을 쓰면 FHD(125%) 에서 잘리므로 CSV 버튼 줄 끝에 둔다
+        self.link_button(file_btn_frame, "관리자 메뉴로", self.admin_menu, width=150, height=42).grid(row=0, column=3, padx=(16, 5))
 
         # CSV 가 밖에서 바뀌었을 때 이 화면의 목록도 함께 새로 그리도록 등록해 둔다
         self._user_list_refresh = refresh_users
@@ -11574,6 +11575,12 @@ class PrinterKioskApp:
         card = self.build_card()
         self.make_title(card, "출력 파일 설정")
 
+        # 저장 버튼 줄의 자리를 먼저 잡는다. 화면 배율이 커서 칸이 모자라도
+        # 잘리는 쪽은 위의 설명이지 저장 버튼이 아니다.
+        footer = ctk.CTkFrame(card, fg_color="transparent")
+        footer.pack(side="bottom", pady=(8, 0))
+        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(side="bottom", fill="x", pady=(8, 0))
+
         columns = ctk.CTkFrame(card, fg_color="transparent")
         columns.pack(pady=(0, 2))
 
@@ -11590,12 +11597,12 @@ class PrinterKioskApp:
         # ==========================================================
         # 왼쪽 — 출력 제한
         # ==========================================================
-        self.body_label(left, "출력 제한", size=20, bold=True).pack(pady=(0, 10))
+        self.body_label(left, "출력 제한", size=18, bold=True).pack(pady=(0, 6))
 
         limit_mode_var = tk.StringVar(value=get_limit_mode())
 
         mode_frame = ctk.CTkFrame(left, fg_color="transparent")
-        mode_frame.pack(pady=(0, 12))
+        mode_frame.pack(pady=(0, 8))
 
         ctk.CTkRadioButton(
             mode_frame, text="파일 개수로 제한", variable=limit_mode_var, value="files",
@@ -11612,22 +11619,22 @@ class PrinterKioskApp:
         ).grid(row=0, column=1)
 
         frame = ctk.CTkFrame(left, fg_color=COLOR_ENTRY_BG, corner_radius=14)
-        frame.pack(pady=(0, 6), ipadx=14, ipady=12)
+        frame.pack(pady=(0, 4), ipadx=14, ipady=6)
 
         # 안쪽을 grid 로 채우면 ipadx/ipady 로 늘어난 여백이 전부
         # 오른쪽·아래쪽에만 남는다. grid_anchor 를 center 로 두면
         # 그 여백을 사방으로 나눠 가져서 내용이 상자 한가운데 온다.
         frame.grid_anchor("center")
 
-        self.body_label(frame, "하루 출력 제한 (파일 수)", size=14).grid(row=0, column=0, padx=10, pady=4, sticky="e")
-        daily_entry = self.make_entry(frame, width=110, height=42, font_size=15)
-        daily_entry.grid(row=0, column=1, padx=10, pady=4)
+        self.body_label(frame, "하루 출력 제한 (파일 수)", size=14).grid(row=0, column=0, padx=10, pady=3, sticky="e")
+        daily_entry = self.make_entry(frame, width=110, height=36, font_size=15)
+        daily_entry.grid(row=0, column=1, padx=10, pady=3)
         daily_entry.insert(0, str(get_daily_limit()))
 
         page_limit_label = self.body_label(frame, "하루 출력 제한 (용지 장수)", size=14)
-        page_limit_label.grid(row=1, column=0, padx=10, pady=4, sticky="e")
-        page_limit_entry = self.make_entry(frame, width=110, height=42, font_size=15)
-        page_limit_entry.grid(row=1, column=1, padx=10, pady=4)
+        page_limit_label.grid(row=1, column=0, padx=10, pady=3, sticky="e")
+        page_limit_entry = self.make_entry(frame, width=110, height=36, font_size=15)
+        page_limit_entry.grid(row=1, column=1, padx=10, pady=3)
         page_limit_entry.insert(0, str(get_daily_page_limit()))
 
         def refresh_mode_ui():
@@ -11644,14 +11651,14 @@ class PrinterKioskApp:
 
         refresh_mode_ui()
 
-        self.body_label(frame, "한 번에 선택 가능한 파일 수", size=14).grid(row=2, column=0, padx=10, pady=4, sticky="e")
-        max_file_entry = self.make_entry(frame, width=110, height=42, font_size=15)
-        max_file_entry.grid(row=2, column=1, padx=10, pady=4)
+        self.body_label(frame, "한 번에 선택 가능한 파일 수", size=14).grid(row=2, column=0, padx=10, pady=3, sticky="e")
+        max_file_entry = self.make_entry(frame, width=110, height=36, font_size=15)
+        max_file_entry.grid(row=2, column=1, padx=10, pady=3)
         max_file_entry.insert(0, str(get_max_files_per_job()))
 
-        self.body_label(frame, "파일 하나당 최대 부수", size=14).grid(row=3, column=0, padx=10, pady=4, sticky="e")
-        max_copies_entry = self.make_entry(frame, width=110, height=42, font_size=15)
-        max_copies_entry.grid(row=3, column=1, padx=10, pady=4)
+        self.body_label(frame, "파일 하나당 최대 부수", size=14).grid(row=3, column=0, padx=10, pady=3, sticky="e")
+        max_copies_entry = self.make_entry(frame, width=110, height=36, font_size=15)
+        max_copies_entry.grid(row=3, column=1, padx=10, pady=3)
         max_copies_entry.insert(0, str(get_max_copies()))
 
         self.body_label(
@@ -11660,22 +11667,24 @@ class PrinterKioskApp:
             "용지 장수 기준일 때는 양면 인쇄 시 2쪽이 1장으로 계산됩니다.\n"
             "무제한 출력 사용자는 위 제한을 적용받지 않습니다.",
             size=13, muted=True, wraplength=340
-        ).pack(pady=(6, 6))
+        ).pack(pady=(2, 6))
 
         # ── 왼쪽 — 파일 선택 기본 폴더 ──
-        ctk.CTkFrame(left, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(0, 12))
+        ctk.CTkFrame(left, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(0, 8))
 
-        self.body_label(left, "파일 선택 기본 폴더", size=20, bold=True).pack(pady=(0, 8))
+        self.body_label(left, "파일 선택 기본 폴더", size=18, bold=True).pack(pady=(0, 2))
 
         current_dir = get_setting("file_open_dir", "")
         self.body_label(
             left,
             f"현재: {current_dir if current_dir else '설정 안 됨 (바탕화면)'}",
-            size=13, muted=True, wraplength=340
-        ).pack(pady=(0, 10))
+            size=13, muted=True, wraplength=420
+        ).pack(pady=(0, 6))
 
-        dir_entry = self.make_entry(left, width=340, height=44, font_size=14, justify="left")
-        dir_entry.pack(pady=(0, 8))
+        dir_entry_row = ctk.CTkFrame(left, fg_color="transparent")
+        dir_entry_row.pack(pady=(0, 4))
+        dir_entry = self.make_entry(dir_entry_row, width=300, height=40, font_size=14, justify="left")
+        dir_entry.grid(row=0, column=0, padx=(0, 8))
         if current_dir:
             dir_entry.insert(0, current_dir)
 
@@ -11684,7 +11693,7 @@ class PrinterKioskApp:
             "학생이 '문서 파일 선택'을 눌렀을 때 열리는 폴더입니다.\n"
             "비워두면 바탕화면에서 시작합니다. (공용 USB가 꽂혀 있으면 공용 USB)",
             size=13, muted=True
-        ).pack(pady=(0, 12))
+        ).pack(pady=(0, 8))
 
         def browse_open_dir():
             selected = filedialog.askdirectory(title="파일 선택 기본 폴더")
@@ -11692,13 +11701,13 @@ class PrinterKioskApp:
                 dir_entry.delete(0, tk.END)
                 dir_entry.insert(0, selected.replace("/", "\\"))
 
-        self.secondary_button(left, "폴더 선택", browse_open_dir, width=150, height=42).pack()
+        self.secondary_button(dir_entry_row, "폴더 선택", browse_open_dir, width=110, height=40, font_size=15).grid(row=0, column=1)
 
 
         # ==========================================================
         # 오른쪽 — 받은 파일 보관
         # ==========================================================
-        self.body_label(right, "받은 파일 저장 폴더", size=20, bold=True).pack(pady=(0, 8))
+        self.body_label(right, "받은 파일 저장 폴더", size=18, bold=True).pack(pady=(0, 2))
 
         current_download = get_setting("download_dir", "")
         actual_download = get_download_dir()
@@ -11706,11 +11715,13 @@ class PrinterKioskApp:
         self.body_label(
             right,
             f"현재: {actual_download}",
-            size=13, muted=True, wraplength=340
-        ).pack(pady=(0, 10))
+            size=13, muted=True, wraplength=420
+        ).pack(pady=(0, 6))
 
-        download_entry = self.make_entry(right, width=340, height=44, font_size=14, justify="left")
-        download_entry.pack(pady=(0, 8))
+        download_entry_row = ctk.CTkFrame(right, fg_color="transparent")
+        download_entry_row.pack(pady=(0, 4))
+        download_entry = self.make_entry(download_entry_row, width=300, height=40, font_size=14, justify="left")
+        download_entry.grid(row=0, column=0, padx=(0, 8))
         if current_download:
             download_entry.insert(0, current_download)
 
@@ -11719,7 +11730,7 @@ class PrinterKioskApp:
             "파일 공유 기능을 통해 받은 파일이 저장되는 폴더입니다.\n"
             "비워두면 프로그램 폴더 안 ReceivedFiles 를 씁니다.",
             size=13, muted=True
-        ).pack(pady=(0, 12))
+        ).pack(pady=(0, 8))
 
         def browse_download_dir():
             selected = filedialog.askdirectory(title="받은 파일 저장 폴더")
@@ -11727,26 +11738,26 @@ class PrinterKioskApp:
                 download_entry.delete(0, tk.END)
                 download_entry.insert(0, selected.replace("/", "\\"))
 
-        self.secondary_button(right, "폴더 선택", browse_download_dir, width=150, height=42).pack(pady=(0, 20))
+        self.secondary_button(download_entry_row, "폴더 선택", browse_download_dir, width=110, height=40, font_size=15).grid(row=0, column=1)
 
         # ── 오른쪽 — 자동 삭제 ──
-        ctk.CTkFrame(right, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(0, 16))
+        ctk.CTkFrame(right, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(0, 8))
 
-        self.body_label(right, "받은 파일 자동 삭제", size=20, bold=True).pack(pady=(0, 4))
+        self.body_label(right, "받은 파일 자동 삭제", size=18, bold=True).pack(pady=(0, 2))
 
         self.body_label(
             right,
             "아래 두 가지가 함께 적용됩니다. 둘 중 먼저 오는 때에 지워집니다.",
             size=13, muted=True
-        ).pack(pady=(0, 10))
+        ).pack(pady=(0, 6))
 
         delete_frame = ctk.CTkFrame(right, fg_color=COLOR_ENTRY_BG, corner_radius=14)
-        delete_frame.pack(pady=(0, 10), ipadx=14, ipady=12)
+        delete_frame.pack(pady=(0, 6), ipadx=14, ipady=4)
         delete_frame.grid_anchor("center")
 
-        self.body_label(delete_frame, "보관 시간 (분)", size=14).grid(row=0, column=0, padx=10, pady=4, sticky="e")
-        delete_entry = self.make_entry(delete_frame, width=110, height=42, font_size=15)
-        delete_entry.grid(row=0, column=1, padx=10, pady=4)
+        self.body_label(delete_frame, "보관 시간 (분)", size=14).grid(row=0, column=0, padx=10, pady=3, sticky="e")
+        delete_entry = self.make_entry(delete_frame, width=110, height=36, font_size=15)
+        delete_entry.grid(row=0, column=1, padx=10, pady=3)
         delete_entry.insert(0, str(get_auto_delete_minutes()))
 
         self.body_label(
@@ -11754,7 +11765,7 @@ class PrinterKioskApp:
             "출력 여부와 상관없이, 파일을 다 받은 시점부터 이 시간이 지나면 지웁니다.\n"
             "뽑으려다 그만둔 파일은 이걸로 정리됩니다. 0 을 넣으면 쓰지 않습니다.",
             size=13, muted=True
-        ).pack(pady=(0, 10))
+        ).pack(pady=(0, 6))
 
         # ── 삭제 시점 고르기 ──
         self.body_label(right, "출력이 끝난 파일은 추가로", size=14, bold=True).pack(pady=(0, 4))
@@ -11794,8 +11805,8 @@ class PrinterKioskApp:
 
         self.body_label(delay_row, "분 뒤에 지운다", size=14).grid(row=0, column=2, padx=(8, 0))
 
-        delete_hint = self.body_label(right, "", size=13, muted=True, wraplength=340)
-        delete_hint.pack(pady=(0, 6))
+        delete_hint = self.body_label(right, "", size=13, muted=True, wraplength=420)
+        delete_hint.pack(pady=(0, 2))
 
         def describe_delete_rule():
             """두 설정을 합쳐 실제로 언제 지워지는지 한 줄로 보여준다."""
@@ -12006,8 +12017,6 @@ class PrinterKioskApp:
             )
             self.admin_menu()
 
-        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(12, 10))
-
         # 공용 USB 설정은 따로 화면으로 둔다. 이 화면은 이미 꽉 차서
         # 칸을 더 쌓으면 FHD(125%) 에서 저장 버튼이 잘리므로 저장 버튼 옆에 나란히 둔다.
         usb_parts = []
@@ -12016,16 +12025,14 @@ class PrinterKioskApp:
         if get_shared_usb_minutes() > 0:
             usb_parts.append(f"{get_shared_usb_minutes()}분")
 
-        save_row = ctk.CTkFrame(card, fg_color="transparent")
-        save_row.pack(pady=(0, 8))
-        self.primary_button(save_row, "저장", save_limits, width=200, height=52).grid(row=0, column=0, padx=8)
+        self.primary_button(footer, "저장", save_limits, width=200, height=52).grid(row=0, column=0, padx=8)
         self.secondary_button(
-            save_row,
+            footer,
             "공용 USB 설정" + (f"  ({' · '.join(usb_parts)} 삭제)" if usb_parts else ""),
             self.shared_usb_screen, width=260, height=52, font_size=15
         ).grid(row=0, column=1, padx=8)
 
-        self.link_button(card, "관리자 메뉴로", self.admin_menu, width=180, height=42).pack()
+        self.link_button(footer, "관리자 메뉴로", self.admin_menu, width=160, height=44).grid(row=0, column=2, padx=8)
 
     def printer_setting_screen(self):
         if not self.require_perm("printer"):
@@ -12304,17 +12311,17 @@ class PrinterKioskApp:
 
         # ---- 기간 ----
         period_frame = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
-        period_frame.pack(pady=(0, 18), ipadx=20, ipady=18)
+        period_frame.pack(pady=(0, 12), ipadx=20, ipady=8)
 
         self.body_label(period_frame, "기간", size=17, bold=True).grid(row=0, column=0, columnspan=2, pady=(0, 12))
 
-        self.body_label(period_frame, "시작일", size=15, muted=True).grid(row=1, column=0, padx=12, pady=8, sticky="e")
+        self.body_label(period_frame, "시작일", size=15, muted=True).grid(row=1, column=0, padx=12, pady=5, sticky="e")
         start_entry = self.make_entry(period_frame, width=220, height=44, font_size=15, justify="left")
-        start_entry.grid(row=1, column=1, padx=12, pady=8)
+        start_entry.grid(row=1, column=1, padx=12, pady=5)
 
-        self.body_label(period_frame, "종료일", size=15, muted=True).grid(row=2, column=0, padx=12, pady=8, sticky="e")
+        self.body_label(period_frame, "종료일", size=15, muted=True).grid(row=2, column=0, padx=12, pady=5, sticky="e")
         end_entry = self.make_entry(period_frame, width=220, height=44, font_size=15, justify="left")
-        end_entry.grid(row=2, column=1, padx=12, pady=8)
+        end_entry.grid(row=2, column=1, padx=12, pady=5)
 
         self.body_label(
             period_frame,
@@ -12324,7 +12331,7 @@ class PrinterKioskApp:
 
         # 빠른 기간 선택
         quick_frame = ctk.CTkFrame(card, fg_color="transparent")
-        quick_frame.pack(pady=(0, 18))
+        quick_frame.pack(pady=(0, 12))
 
         def set_period(days):
             end = date.today()
@@ -12346,11 +12353,11 @@ class PrinterKioskApp:
 
         # ---- 대상 ----
         target_frame = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
-        target_frame.pack(pady=(0, 18), ipadx=20, ipady=18)
+        target_frame.pack(pady=(0, 12), ipadx=20, ipady=8)
 
-        self.body_label(target_frame, "특정 사용자만 (비워두면 전체)", size=15, muted=True).grid(row=0, column=0, padx=12, pady=8, sticky="e")
+        self.body_label(target_frame, "특정 사용자만 (비워두면 전체)", size=15, muted=True).grid(row=0, column=0, padx=12, pady=5, sticky="e")
         user_entry = self.make_entry(target_frame, width=220, height=44, font_size=15, justify="left")
-        user_entry.grid(row=0, column=1, padx=12, pady=8)
+        user_entry.grid(row=0, column=1, padx=12, pady=5)
 
         self.body_label(
             target_frame,
@@ -12497,7 +12504,7 @@ class PrinterKioskApp:
             card,
             "건별 기록은 출력 한 건마다 한 줄로, 집계는 사용자 한 명마다 한 줄로 저장됩니다.",
             size=14, muted=True
-        ).pack(pady=(0, 20))
+        ).pack(pady=(0, 10))
 
         self.link_button(card, "출력 기록 관리로", self.log_manage_screen, width=200, height=42).pack()
 
@@ -12673,23 +12680,23 @@ class PrinterKioskApp:
 
         # ── 비밀번호 변경 ──
         frame = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=14)
-        frame.pack(pady=(0, 16), ipadx=16, ipady=16)
+        frame.pack(pady=(0, 14), ipadx=16, ipady=8)
 
         # grid 로 채운 상자는 ipadx/ipady 여백이 오른쪽·아래쪽에만 남는다.
         # center 로 두면 여백이 사방으로 나뉘어 내용이 가운데 온다.
         frame.grid_anchor("center")
 
-        self.body_label(frame, "현재 비밀번호", size=17).grid(row=0, column=0, padx=10, pady=10)
+        self.body_label(frame, "현재 비밀번호", size=17).grid(row=0, column=0, padx=10, pady=5)
         old_entry = self.make_entry(frame, width=220, height=46, font_size=16, show="*")
-        old_entry.grid(row=0, column=1, padx=10, pady=10)
+        old_entry.grid(row=0, column=1, padx=10, pady=5)
 
-        self.body_label(frame, "새 비밀번호", size=17).grid(row=1, column=0, padx=10, pady=10)
+        self.body_label(frame, "새 비밀번호", size=17).grid(row=1, column=0, padx=10, pady=5)
         new_entry = self.make_entry(frame, width=220, height=46, font_size=16, show="*")
-        new_entry.grid(row=1, column=1, padx=10, pady=10)
+        new_entry.grid(row=1, column=1, padx=10, pady=5)
 
-        self.body_label(frame, "새 비밀번호 확인", size=17).grid(row=2, column=0, padx=10, pady=10)
+        self.body_label(frame, "새 비밀번호 확인", size=17).grid(row=2, column=0, padx=10, pady=5)
         confirm_entry = self.make_entry(frame, width=220, height=46, font_size=16, show="*")
-        confirm_entry.grid(row=2, column=1, padx=10, pady=10)
+        confirm_entry.grid(row=2, column=1, padx=10, pady=5)
 
         def save_password():
             old_pw = old_entry.get()
@@ -12716,10 +12723,10 @@ class PrinterKioskApp:
             messagebox.showinfo("완료", "관리자 비밀번호가 변경되었습니다.")
             self.admin_menu()
 
-        self.primary_button(card, "비밀번호 변경", save_password, width=220, height=48).pack(pady=(0, 24))
+        self.primary_button(card, "비밀번호 변경", save_password, width=220, height=48).pack(pady=(0, 18))
 
         divider = ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1)
-        divider.pack(fill="x", pady=(0, 24))
+        divider.pack(fill="x", pady=(0, 18))
 
         # ── 관리자 바코드 코드 설정 ──
         self.body_label(card, "관리자 모드 접근 코드", size=20, bold=True).pack(pady=(0, 8))
@@ -12732,7 +12739,7 @@ class PrinterKioskApp:
         ).pack(pady=(0, 14))
 
         barcode_frame = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=14)
-        barcode_frame.pack(pady=(0, 16), ipadx=16, ipady=16)
+        barcode_frame.pack(pady=(0, 14), ipadx=16, ipady=8)
         barcode_frame.grid_anchor("center")
 
         current_barcode = get_setting("admin_barcode", "")
@@ -12764,8 +12771,8 @@ class PrinterKioskApp:
                 messagebox.showinfo("완료", "관리자 코드를 삭제했습니다.")
             self.admin_menu()
 
-        self.primary_button(card, "코드 저장", save_barcode, width=220, height=48).pack(pady=(0, 12))
-        self.link_button(card, "관리자 메뉴로", self.admin_menu).pack()
+        self.primary_button(card, "코드 저장", save_barcode, width=220, height=48).pack(pady=(0, 8))
+        self.link_button(card, "관리자 메뉴로", self.admin_menu, width=180, height=42).pack()
 
     def admin_account_screen(self):
         """
@@ -13149,7 +13156,7 @@ class PrinterKioskApp:
 
         tree = ttk.Treeview(
             card, columns=("date", "time", "actor", "action", "detail"),
-            show="headings", height=14, style="App.Treeview"
+            show="headings", height=11, style="App.Treeview"
         )
         tree.heading("date", text="날짜")
         tree.heading("time", text="시각")
@@ -14304,7 +14311,7 @@ class PrinterKioskApp:
 
         # ---- 인증 방식 ----
         box = ctk.CTkFrame(card, fg_color=COLOR_ENTRY_BG, corner_radius=16)
-        box.pack(fill="x", pady=(0, 14), ipady=6)
+        box.pack(fill="x", pady=(0, 10), ipady=2)
 
         self.body_label(box, "바코드 인증 방식", size=19, bold=True).pack(pady=(14, 10))
 
@@ -14431,7 +14438,7 @@ class PrinterKioskApp:
         ).grid(row=0, column=1, padx=6)
 
         # ---- 저장 ----
-        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(16, 14))
+        ctk.CTkFrame(card, fg_color=COLOR_BORDER, height=1).pack(fill="x", pady=(10, 10))
 
         def save():
             mode = SCAN_MODE_RECORD if mode_var.get() == mode_labels[SCAN_MODE_RECORD] else SCAN_MODE_LOOKUP
@@ -14449,7 +14456,7 @@ class PrinterKioskApp:
             self.kiosk_setting_screen()
 
         row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(pady=(0, 10))
+        row.pack(pady=(0, 6))
         self.primary_button(row, "저장", save, width=180, height=50).grid(row=0, column=0, padx=6)
         scan_btn = self.secondary_button(row, "바코드 스캔 기록 보기", lambda: self.scan_log_screen(back=self.student_access_screen),
                                          width=210, height=50)
